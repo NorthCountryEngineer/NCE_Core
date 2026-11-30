@@ -675,6 +675,7 @@ from .app_factory_models import AppProject  # noqa: E402,F401
 from .documentation_models import DocumentationPage, DocumentationRevision, DocumentationSource  # noqa: E402,F401
 from .rule_models import AIRulePolicy, AIRuleRevision, AIUsageMeter, AIUsageReservation  # noqa: E402,F401
 from .development_models import DevelopmentObject, DevelopmentRevision, DevelopmentRun  # noqa: E402,F401
-from .cloud_models import CloudPlatform, CloudApplication, CloudRelease, CloudHostingAssignment  # noqa: E402,F401
+from .cloud_models import (CloudApplication, CloudApplicationDefinition, CloudHostingAssignment,  # noqa: E402,F401
+    CloudPlatform, CloudRelease)
 from .transfer_models import ApplicationTransfer, TransferReceipt, ApplicationPlacementReference  # noqa: E402,F401
 from .edge_models import EdgeDevice, EdgeEnrollment, EdgeCredential, EdgeRelease, EdgeJob  # noqa: E402,F401

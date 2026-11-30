@@ -167,6 +167,28 @@ class CloudApplication(TaggedResource):
         return self.name
 
 
+class CloudApplicationDefinition(models.Model):
+    """Logical identity anchored to the application's existing placement."""
+
+    primary_target = models.OneToOneField(CloudApplication, primary_key=True, on_delete=models.CASCADE,
+        related_name='application_definition')
+
+    @property
+    def organization(self):
+        return self.primary_target.organization
+
+    @property
+    def organization_id(self):
+        return self.primary_target.organization_id
+
+    @property
+    def name(self):
+        return self.primary_target.name
+
+    def __str__(self):
+        return self.name
+
+
 class CloudHostingAssignment(models.Model):
     """Operator-only adoption of one existing app; never a tenant platform grant."""
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)

@@ -1,5 +1,44 @@
 # Deploy applications through Core
 
+## Application definitions and existing placements
+
+Core records one logical application definition for each existing cloud
+application. Its primary target is the existing placement, and the definition
+uses that placement's UUID, name and owning organization. The database allows
+only one definition per primary target. Ordinary application creation links the
+new placement in the same transaction. The existing form creates standalone
+applications, with no option to attach another target or combine existing
+applications. Matching names or repositories never combine applications.
+The primary-target link is the only placement relation in this release.
+Supporting additional placements requires a separate membership relation.
+
+The definition does not grant access or select a provider. Core still uses the
+application's existing URL, organization, environment, hosting assignment and
+provider binding when preparing or running a release. The existing Lightsail
+release uses the same binding, source checks and reviewed plan. Drafts,
+completed releases, credentials and registered installations retain their
+original identifiers and records. If an authorized adoption moves a primary
+target to a new owner, the definition derives ownership from that placement.
+
+### Upgrade and recovery
+
+During a Core upgrade, migration `0048_cloud_application_definition` adds a
+separate table and backfills it from existing placements. Use the regular Core
+backup and stopped-writer rollout. The backfill does not call providers or
+update existing application or release rows. For an image rollback, retain the
+additive table and boot the prior compatible Core image. If that image created
+applications during the rollback, stop application writes and reconcile them
+after restoring the new image. Defer application deletion until the updated
+image is active, so Django can follow the new relationship.
+
+```sh
+python manage.py backfill_cloud_application_definitions
+```
+
+The reconciliation can run repeatedly. Verify the current Core image and health,
+then open an existing Lightsail application and its existing release history
+with an authorized account. This schema change requires no application release.
+
 ## Transfer an existing hosted application to another organization
 
 An operator adoption can move an entire existing application to another Core

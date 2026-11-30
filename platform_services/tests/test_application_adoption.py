@@ -15,7 +15,8 @@ from oauth2_provider.models import get_access_token_model, get_refresh_token_mod
 from identity.models import (ApplicationAccountAccess, AuditEvent, AuthenticationPolicy, Membership, Organization,
     PermissionTag, ProtectedResource, Role, Service, ServicePermission, User)
 from platform_services.application_adoption import apply_adoption, plan_adoption
-from platform_services.cloud_models import CloudApplication, CloudHostingAssignment, CloudPlatform, CloudRelease
+from platform_services.cloud_models import (CloudApplication, CloudApplicationDefinition, CloudHostingAssignment,
+    CloudPlatform, CloudRelease)
 from platform_services.environments import create_environment
 from platform_services.external_apps import register_external_deployment
 from platform_services.models import ApplicationPin, AgentBinding, AgentAccount, Installation, MarketplacePackage
@@ -107,6 +108,8 @@ class ApplicationAdoptionTests(TestCase):
     def test_apply_preserves_identity_ciphertext_history_and_provider(self):
         ids = (self.app.pk, self.installation.pk, self.installation.service_id,
             self.deployment.pk, self.deployment.application_id, self.deployment.resource_application_id)
+        definition = CloudApplicationDefinition.objects.create(primary_target=self.app)
+        self.assertEqual(definition.organization_id, self.source.pk)
         ciphertext = self.deployment.encrypted_bundle
         secret = self.deployment.resource_application.client_secret
         history = self.history.snapshot.copy()
@@ -117,6 +120,9 @@ class ApplicationAdoptionTests(TestCase):
         self.assertEqual(ids, (self.app.pk, self.installation.pk, self.installation.service_id,
             self.deployment.pk, self.deployment.application_id, self.deployment.resource_application_id))
         self.assertEqual(self.app.organization_id, self.target.pk)
+        self.assertEqual(self.app.application_definition.pk, definition.pk)
+        self.assertEqual(self.app.application_definition.organization_id, self.target.pk)
+        self.assertFalse(CloudApplicationDefinition.objects.filter(primary_target__organization=self.source).exists())
         self.assertEqual(self.installation.service.organization_id, self.target.pk)
         self.assertEqual(self.deployment.environment_id, self.newenv.pk)
         self.assertEqual(self.deployment.parent.installation.organization_id, self.target.pk)

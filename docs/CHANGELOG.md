@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-11-30 — Logical cloud application definitions
+
+Add a logical definition for each existing cloud application by linking its
+current placement. The backfill uses a separate table, and new applications
+receive a definition when created. Existing placement URLs, hosting bindings,
+Lightsail release behavior, credential references and historical release records
+retain their contracts. Multi-target creation remains disabled. See the
+[deployment and recovery instructions](cloud-deployments.md#application-definitions-and-existing-placements).
+Local verification passed 238 focused checks covering the populated migration,
+rollback, adoption, provider dispatch, release recovery and documentation.
+The broader local Core suite passed 998 tests and skipped 25. System and
+migration-drift checks passed.
+
 ## 2026-11-04 — Independent application transfer and hosted-runtime compatibility
 
 Added a metadata-only transfer coordinator with one-use source pairing offers,

@@ -16,10 +16,11 @@ from django.utils import timezone
 
 from identity.access import Principal, require_access, resource_organization
 from identity.models import AuditEvent, Membership, User
-from .cloud_models import CloudApplication, CloudPlatform, CloudRelease, digest, hosted_assignment
+from .cloud_models import CloudApplication, CloudApplicationDefinition, CloudPlatform, CloudRelease, digest, hosted_assignment
 from platform_services.github_ci import CIGateError
 
 logger = logging.getLogger(__name__)
+APPLICATION_FIELDS = {'name', 'slug', 'platform', 'environment', 'repository', 'branch', 'commit', 'archetype', 'public_origin'}
 
 
 def authorized(principal, resource, action='cloud.manage'):
@@ -126,12 +127,15 @@ def verify_platform(platform, principal):
 @transaction.atomic
 def create_application(organization, principal, **fields):
     authorized(principal, organization, 'cloud.application_create')
+    if fields.keys() - APPLICATION_FIELDS:
+        raise ValidationError('Unsupported application setting.')
     app = CloudApplication(organization=organization, **fields)
     authorized(principal, app, 'cloud.application_create')
     _ready(app.platform)
     app.commit = resolve_source(app.platform, app.repository, app.branch, app.commit)
     app.full_clean()
     app.save()
+    CloudApplicationDefinition.objects.create(primary_target=app)
     _audit(app, principal.user, 'cloud.application_created')
     return app
 
@@ -143,13 +147,14 @@ def update_application(app, principal, **fields):
     if app.releases.filter(status__in=['queued', 'running']).exists():
         raise ValidationError('Wait for the current release to finish or cancel it first.')
     for key, value in fields.items():
-        if key not in {'name', 'slug', 'platform', 'environment', 'repository', 'branch', 'commit', 'archetype', 'public_origin'}:
+        if key not in APPLICATION_FIELDS:
             raise ValidationError('Unsupported application setting.')
         setattr(app, key, value)
     _ready(app.platform)
     app.commit = resolve_source(app.platform, app.repository, app.branch, app.commit)
     app.full_clean()
     app.save()
+    CloudApplicationDefinition.objects.get_or_create(primary_target=app)
     _audit(app, principal.user, 'cloud.application_updated')
     return app
 
