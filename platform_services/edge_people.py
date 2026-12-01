@@ -33,6 +33,7 @@ MAX_JPEG = 32 * 1024
 MAX_SIDE = 320
 MAX_UPDATES = 5
 PAGE_SIZE = 50
+AGENT_PAGE_SIZE = 45  # Page + five accepted aliases + their roots stays below 105.
 MAX_REQUEST = 1024 * 1024
 SEEN_INTERVAL = timedelta(hours=1)
 
@@ -479,6 +480,27 @@ def new_data(update, device, now):
     return data
 
 
+def agent_page(dataset, page):
+    """Every live alias target travels with its tombstone in the same response."""
+    rows = {row.event_id: row for row in page}
+    targets = {row.data.get('merged_into') for row in page if row.data.get('merged_into')}
+    roots = {row.event_id: row for row in dataset.records.filter(event_id__in=targets)}
+    for target in roots.values():
+        if not target.data['deleted'] and not target.data.get('merged_into'):
+            rows.setdefault(target.event_id, target)
+    values = []
+    for row in rows.values():
+        data = row.data
+        target_id = data.get('merged_into')
+        target = roots.get(target_id)
+        if target_id and (target is None or target.data['deleted'] or target.data.get('merged_into')):
+            # A cleared/missing target is not a live identity redirect. Retain
+            # deletion and use this UUID's own tombstone hash for v1 clients.
+            data = {**data, 'merged_into': None}
+        values.append(person_values(data, agent=True))
+    return values
+
+
 @transaction.atomic
 def sync(credential, value):
     fields(value, {'people', 'cursor'}, {'people'})
@@ -537,14 +559,14 @@ def sync(credential, value):
             edge.audit(installation, 'edge.person_reconciled', device=device, target=canonical.event_id)
         accepted.append(update['id'])
         include.add(update['id'])
-    rows = list(dataset.records.filter(pk__gt=after).order_by('pk')[:PAGE_SIZE+1])
-    page = rows[:PAGE_SIZE]
+    rows = list(dataset.records.filter(pk__gt=after).order_by('pk')[:AGENT_PAGE_SIZE+1])
+    page = rows[:AGENT_PAGE_SIZE]
     seen = {row.event_id for row in page}
     # Include accepted records immediately even when the paging cursor is later.
     page += list(dataset.records.filter(event_id__in=include-seen).order_by('pk'))
-    return {'accepted': accepted, 'deferred': deferred, 'people': [person_values(row.data, agent=True) for row in page],
-            'next_cursor': rows[PAGE_SIZE-1].pk if len(rows) > PAGE_SIZE else None,
-            'has_more': len(rows) > PAGE_SIZE}
+    return {'accepted': accepted, 'deferred': deferred, 'people': agent_page(dataset, page),
+            'next_cursor': rows[AGENT_PAGE_SIZE-1].pk if len(rows) > AGENT_PAGE_SIZE else None,
+            'has_more': len(rows) > AGENT_PAGE_SIZE}
 
 
 def _cleanup_snapshot(dataset):
