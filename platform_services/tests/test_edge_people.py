@@ -523,3 +523,239 @@ class EdgePeopleTests(TestCase):
         self.assertTrue(body['has_more'])
         live = {item['id'] for item in body['people'] if not item['deleted']}
         self.assertTrue(all(item['merged_into'] in live for item in body['people'] if item['merged_into']))
+
+    def person_record(self, value, name=None, **kwargs):
+        if name is not None:
+            value = {**value, 'legacy_name': name}
+        result = self.upload(value, **kwargs)
+        self.assertEqual(result.status_code, 200, result.content)
+        return DataRecord.objects.get(event_id=value['id'])
+
+    def human_merge(self, source, target, **kwargs):
+        return self.api('/people/'+edge_people.identity_hash(source.data['id'])+'/merge/', {
+            'target_id':edge_people.identity_hash(target.data['id']),
+            'expected_revision':source.data['revision'],
+            'target_expected_revision':target.data['revision'],
+        }, **kwargs)
+
+    def test_human_merge_keeps_selected_named_target_and_flattens_aliases(self):
+        source_value, target_value, alias_value = observed(), observed(), observed()
+        source = self.person_record(source_value, 'Older source')
+        target = self.person_record(target_value, 'Chosen target')
+        alias_value['embeddings'] = source_value['embeddings']
+        alias = self.person_record(alias_value)
+        source.refresh_from_db()
+        self.assertEqual(alias.data['merged_into'], source.data['id'])
+        old_target_revision = target.data['revision']
+        response = self.human_merge(source, target)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response['Cache-Control'], 'private, no-store')
+        self.assertEqual(response.json()['merged_person_id'], source.data['id'])
+        person = response.json()['person']
+        self.assertEqual((person['id'], person['identity_hash'], person['name'], person['named']),
+            (target.data['id'], edge_people.identity_hash(target.data['id']), 'Chosen target', True))
+        self.assertEqual(person['revision'], old_target_revision+1)
+        for row in (source, alias):
+            row.refresh_from_db()
+            self.assertTrue(row.data['deleted'])
+            self.assertEqual(row.data['merged_into'], target.data['id'])
+            self.assertEqual(row.data['samples'], [])
+            self.assertEqual(row.data['embeddings'], [])
+        self.assertEqual(len(self.api('/people/', method='GET').json()['people']), 1)
+        audit = AuditEvent.objects.get(action='edge.person_merged')
+        self.assertEqual(audit.actor, self.admin)
+        self.assertEqual(audit.target, source.data['id'])
+        self.assertEqual(audit.reason_code, 'merged-into:'+target.data['id'])
+
+    def test_human_merge_rejects_self_stale_deleted_and_alias_selections(self):
+        source = self.person_record(observed(), 'Source')
+        target = self.person_record(observed(), 'Target')
+        self.assertEqual(self.human_merge(source, source).status_code, 400)
+        stale = deepcopy(source)
+        stale.data['revision'] -= 1
+        self.assertEqual(self.human_merge(stale, target).status_code, 400)
+        changed = deepcopy(target)
+        changed.data['revision'] += 1
+        self.assertEqual(self.human_merge(source, changed).status_code, 409)
+        changed = deepcopy(source)
+        changed.data['revision'] += 1
+        self.assertEqual(self.human_merge(changed, target).status_code, 409)
+        self.assertEqual(self.human_merge(source, target).status_code, 200)
+        target.refresh_from_db()
+        self.assertEqual(self.human_merge(source, target).status_code, 409)
+        fresh = self.person_record(observed(), 'Fresh')
+        self.assertEqual(self.human_merge(fresh, source).status_code, 409)
+        self.api('/people/'+target.data['id']+'/', {'expected_revision':target.data['revision']}, method='DELETE')
+        target.refresh_from_db()
+        self.assertEqual(self.human_merge(fresh, target).status_code, 409)
+        fresh.refresh_from_db()
+        self.assertFalse(fresh.data['deleted'])
+
+    def test_human_merge_rejects_nonpositive_boolean_or_unknown_fields(self):
+        source = self.person_record(observed(), 'Source')
+        target = self.person_record(observed(), 'Target')
+        payload = {'target_id':target.data['id'], 'expected_revision':source.data['revision'],
+                   'target_expected_revision':target.data['revision']}
+        for update in ({'expected_revision':True}, {'target_expected_revision':0},
+                       {'target_id':[]}, {'manual_identity_confirmed':True}):
+            response = self.api('/people/'+source.data['id']+'/merge/', {**payload, **update})
+            self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(self.api('/people/'+source.data['id']+'/merge/', payload, method='GET').status_code, 405)
+
+    def test_human_merge_requires_manage_on_all_sources_and_same_installation(self):
+        source = self.person_record(observed(), 'Source')
+        target = self.person_record(observed(), 'Target')
+        before = {row.pk:deepcopy(row.data) for row in (source, target)}
+        self.assertEqual(self.human_merge(source, target, token=self.reader_token).status_code, 403)
+        self.assertEqual({row.pk:row.data for row in DataRecord.objects.filter(pk__in=before)}, before)
+        other_token = self.oauth(self.admin, self.other_app, self.admin_evidence)
+        self.assertEqual(self.human_merge(source, target, token=other_token).status_code, 404)
+        other_device, _, code = edge.create_enrollment(self.installation, self.principal, 'Private source')
+        _, _, token = edge.enroll(code, 'Private source', '0.1.0', {})
+        self.person_record(observed(), 'Private', token=token)
+        source.data['source_device_ids'] = [str(self.device.pk), str(other_device.pk)]
+        source.save(update_fields=['data'])
+        reader_role = self.reader_member.roles.get(slug='robot-reader')
+        reader_role.permissions.add(self.installation.service.permissions.get(codename='device-manage'))
+        tag = PermissionTag.objects.create(organization=self.organization, slug='private-merge-source',
+                                          name='Private merge source', allow_workloads=True)
+        other_device.permission_tags.add(tag)
+        before = {row.pk:deepcopy(row.data) for row in (source, target)}
+        self.assertEqual(self.human_merge(source, target, token=self.reader_token).status_code, 403)
+        self.assertEqual(self.human_merge(target, source, token=self.reader_token).status_code, 403)
+        self.assertEqual({row.pk:row.data for row in DataRecord.objects.filter(pk__in=before)}, before)
+        self.admin.memberships.get(organization=self.organization).access_tags.add(tag)
+        with patch('platform_services.edge_people.MAX_SOURCES', 1):
+            self.assertEqual(self.human_merge(source, target).status_code, 409)
+        self.assertEqual({row.pk:row.data for row in DataRecord.objects.filter(pk__in=before)}, before)
+        with patch('platform_services.edge_people.edge.authorize', wraps=edge.authorize) as authorize:
+            self.assertEqual(self.human_merge(source, target).status_code, 200)
+        managed_devices = {str(call.kwargs['resource'].pk) for call in authorize.call_args_list
+                           if len(call.args)>2 and call.args[2]=='device-manage' and 'resource' in call.kwargs}
+        self.assertEqual(managed_devices, {str(self.device.pk), str(other_device.pk)})
+
+    def test_human_merge_refuses_embedding_model_mismatch_without_partial_writes(self):
+        source = self.person_record(observed(), 'Source')
+        target = self.person_record(observed(), 'Target')
+        source.data['embedding_model'] = 'other-model'; source.save(update_fields=['data'])
+        before = {row.pk:deepcopy(row.data) for row in (source, target)}
+        self.assertEqual(self.human_merge(source, target).status_code, 409)
+        self.assertEqual({row.pk:row.data for row in DataRecord.objects.filter(pk__in=before)}, before)
+
+    def test_human_merge_preserves_time_and_face_photo_over_legacy_body_sample(self):
+        legacy = observed(); legacy['embeddings'] = []
+        target = self.person_record(legacy, 'Person')
+        face = observed(); face['first_seen'] = (timezone.now()-timedelta(days=2)).isoformat()
+        face['last_seen'] = (timezone.now()+timedelta(minutes=1)).isoformat()
+        source = self.person_record(face)
+        self.assertEqual(self.human_merge(source, target).status_code, 200)
+        target.refresh_from_db()
+        self.assertEqual(target.data['samples'], face['samples'])
+        self.assertEqual(target.data['embeddings'], face['embeddings'])
+        self.assertEqual(target.data['first_seen'], face['first_seen'])
+        self.assertEqual(target.data['last_seen'], face['last_seen'])
+        self.assertTrue(target.data['manual_identity_confirmed'])
+
+    def test_human_confirmed_appearances_match_without_relaxing_automatic_candidates(self):
+        original = observed(); original['embeddings'] = [[1.] + [0.]*127]
+        target = self.person_record(original, 'Person')
+        appearance = observed(); appearance['embeddings'] = [[0., 1.] + [0.]*126]
+        source = self.person_record(appearance)
+        self.assertEqual(self.human_merge(source, target).status_code, 200)
+        target.refresh_from_db()
+        self.assertFalse(edge_people.coherent(target.data['embeddings']))
+        seen = observed(); seen['embeddings'] = appearance['embeddings']
+        response = self.upload(seen)
+        self.assertEqual(response.status_code, 200, response.content)
+        seen_record = DataRecord.objects.get(event_id=seen['id'])
+        self.assertEqual(seen_record.data['merged_into'], target.data['id'])
+        forged = observed(); forged['manual_identity_confirmed'] = True
+        self.assertEqual(self.upload(forged).status_code, 400)
+        inconsistent = observed(); inconsistent['embeddings'] = original['embeddings'] + appearance['embeddings']
+        self.assertEqual(self.upload(inconsistent).json()['deferred'],
+                         [{'id':inconsistent['id'], 'reason':'ambiguous_match'}])
+        self.assertFalse(DataRecord.objects.filter(event_id=inconsistent['id']).exists())
+
+    def test_manually_merged_unknown_keeps_its_selected_identity_during_sync(self):
+        one, two = observed(), observed()
+        one['embeddings'] = [[1.] + [0.]*127]
+        two['embeddings'] = [[0., 1.] + [0.]*126]
+        target = self.person_record(one)
+        source = self.person_record(two)
+        self.assertEqual(self.human_merge(source, target).status_code, 200)
+        other = observed(); other.update(embeddings=one['embeddings'], legacy_name='Separate human label')
+        self.assertEqual(self.upload(other).status_code, 200)
+        replay = self.upload(one)
+        self.assertEqual(replay.status_code, 200, replay.content)
+        target.refresh_from_db()
+        self.assertFalse(target.data['deleted'])
+        self.assertFalse(target.data['named'])
+        self.assertTrue(target.data['manual_identity_confirmed'])
+
+    def test_older_ordinary_identity_cannot_replace_a_manually_selected_target(self):
+        earlier = observed(); earlier['embeddings'] = [[0., 0., 1.] + [0.]*125]
+        older_record = self.person_record(earlier)
+        source_value = observed(); source_value['embeddings'] = [[0., 1.] + [0.]*126]
+        source = self.person_record(source_value)
+        chosen = observed(); chosen['embeddings'] = [[1.] + [0.]*127]
+        target = self.person_record(chosen)
+        self.assertEqual(self.human_merge(source, target).status_code, 200)
+        target.refresh_from_db()
+        prototypes = deepcopy(target.data['embeddings'])
+        earlier['embeddings'] = chosen['embeddings']
+        self.assertEqual(self.upload(earlier).status_code, 200)
+        target.refresh_from_db(); older_record.refresh_from_db()
+        self.assertFalse(target.data['deleted'])
+        self.assertTrue(target.data['manual_identity_confirmed'])
+        self.assertEqual(target.data['embeddings'], prototypes)
+        self.assertEqual(older_record.data['merged_into'], chosen['id'])
+
+    def test_confirmed_roots_require_explicit_merge_and_cleanup_defers(self):
+        source, target = self.person_record(observed()), self.person_record(observed())
+        self.assertEqual(self.human_merge(source, target).status_code, 200)
+        target.refresh_from_db()
+        other = self.person_record(observed())
+        # Independently reviewed roots can later carry overlapping appearances.
+        other.data.update(manual_identity_confirmed=True,
+                          embeddings=deepcopy(target.data['embeddings']))
+        other.save(update_fields=['data'])
+        for named in (False, True):
+            other.data['named'] = named
+            other.save(update_fields=['data'])
+            before = {row.pk:deepcopy(row.data) for row in (target, other)}
+            with self.assertRaises(edge.Conflict):
+                edge_people.merge_records(edge_people.registry(self.installation), target, other, timezone.now())
+            self.assertEqual({row.pk:row.data for row in DataRecord.objects.filter(pk__in=before)}, before)
+        other.data['named'] = False
+        other.save(update_fields=['data'])
+        plan = edge_people.plan_cleanup(self.installation, self.principal, [target.event_id], clear_unknown=False)
+        self.assertEqual(plan['actions'], [])
+        self.assertEqual(plan['deferred'], [{'id':target.event_id, 'reason':'ambiguous_match'}])
+        repeated = observed(other.event_id); repeated['embeddings'] = other.data['embeddings']
+        self.assertEqual(self.upload(repeated).status_code, 200)
+        other.refresh_from_db()
+        self.assertFalse(other.data['deleted'])
+        self.assertTrue(other.data['manual_identity_confirmed'])
+
+    def test_human_merge_keeps_prototype_and_image_bounds_and_stops_stale_replay(self):
+        target = self.person_record(observed(), 'Person')
+        anchor = target.data['embeddings'][0]
+        first_picture = target.data['samples'][0]
+        merged = []
+        for index in range(1, 6):
+            value = observed(); value['embeddings'] = [[0.]*index+[1.]+[0.]*(127-index)]
+            source = self.person_record(value, 'Source '+str(index))
+            self.assertEqual(self.human_merge(source, target).status_code, 200)
+            target.refresh_from_db(); merged.append(value)
+            self.assertIn(value['embeddings'][0], target.data['embeddings'])
+        self.assertLessEqual(len(target.data['embeddings']), 3)
+        self.assertEqual(target.data['embeddings'][0], anchor)
+        self.assertEqual(target.data['samples'], [first_picture])
+        for value in merged:
+            response = self.upload(value)
+            self.assertEqual(response.status_code, 200, response.content)
+            self.assertTrue(DataRecord.objects.get(event_id=value['id']).data['deleted'])
+        response = self.api('/agent/people/sync/', {'people':[], 'cursor':target.pk}, token=self.agent_token)
+        page = response.json()['people']; live = {p['id'] for p in page if not p['deleted']}
+        self.assertIn(target.data['id'], live)
+        self.assertTrue(all(p['merged_into'] in live for p in page if p['merged_into']))

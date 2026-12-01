@@ -305,6 +305,13 @@ def person_sample(request, pk, sample_pk):
     return result
 
 
+@human_api(('POST',))
+def merge_person(request, pk):
+    from . import edge_people
+    return private_response(edge_people.merge_person(request.edge_installation,
+        request.access_principal, pk, edge_people.request_body(request, 4096)))
+
+
 @agent_api()
 def sync_people(request):
     from . import edge_people

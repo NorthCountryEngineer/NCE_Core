@@ -347,6 +347,77 @@ def rename(installation, principal, person_id, value):
     return person_values(data)
 
 
+def manual_prototypes(original, incoming):
+    """Keep a bounded, diverse set of appearances explicitly joined by a person."""
+    unique = []
+    for vector in [*original, *incoming]:
+        if not any(cosine(vector, stored) >= .95 for stored in unique):
+            unique.append(vector)
+    if not unique:
+        return []
+    # Retain the target's first anchor, then cover the most different confirmed
+    # appearances. A human merge can legitimately join dissimilar face poses.
+    selected = [unique.pop(0)]
+    novel_incoming = [vector for vector in incoming
+                      if not any(cosine(vector, stored) >= .95 for stored in original)]
+    if original and novel_incoming:
+        # The confirmation must teach at least one new source appearance even
+        # when the target already occupies all three prototype slots.
+        newest = min(novel_incoming, key=lambda vector: cosine(vector, selected[0]))
+        selected.append(newest)
+        unique = [vector for vector in unique if cosine(vector, newest) < .95]
+    while unique and len(selected) < MAX_EMBEDDINGS:
+        index = min(range(len(unique)), key=lambda i: max(cosine(unique[i], old) for old in selected))
+        selected.append(unique.pop(index))
+    return selected
+
+
+@transaction.atomic
+def merge_person(installation, principal, person_id, value):
+    fields(value, {'target_id', 'expected_revision', 'target_expected_revision'},
+           {'target_id', 'expected_revision', 'target_expected_revision'})
+    if (not isinstance(value['target_id'], str)
+            or any(type(value[key]) is not int or value[key] < 1
+                   for key in ('expected_revision', 'target_expected_revision'))):
+        raise ValidationError('Use a target identity and positive expected revisions.')
+    dataset = registry(installation, lock=True)
+    source = record_for(installation, person_id, lock=True, allow_alias=False)
+    target = record_for(installation, value['target_id'], lock=True, allow_alias=False)
+    authorize_record(installation, principal, source, 'device-manage')
+    authorize_record(installation, principal, target, 'device-manage')
+    if source.pk == target.pk:
+        raise ValidationError('Choose a different person to merge into.')
+    if source.data['deleted'] or target.data['deleted']:
+        raise edge.Conflict('A selected person was deleted; refresh before merging.')
+    if (source.data['revision'] != value['expected_revision']
+            or target.data['revision'] != value['target_expected_revision']):
+        raise edge.Conflict('A selected person changed; refresh before merging.')
+    if source.data['embedding_model'] != target.data['embedding_model'] or target.data['embedding_model'] != 'sface-v1':
+        raise edge.Conflict('The selected face models differ.')
+    aliases = list(dataset.records.filter(data__merged_into=source.data['id']))
+    for alias in aliases:
+        authorize_record(installation, principal, alias, 'device-manage')
+    now = timezone.now()
+    data = merge_data(target.data, source.data, source_ids(source.data), now)
+    if not target.data['embeddings'] and source.data['embeddings']:
+        # Prefer an actual face example over a preserved legacy body-only photo.
+        data['samples'] = deepcopy(source.data['samples'][:MAX_SAMPLES])
+    data['embeddings'] = manual_prototypes(target.data['embeddings'], source.data['embeddings'])
+    data['manual_identity_confirmed'] = True
+    data['last_seen'] = max(parse_datetime(target.data['last_seen']),
+                            parse_datetime(source.data['last_seen'])).isoformat()
+    data['last_synced_at'] = now.isoformat()
+    data['revision'] = target.data['revision'] + 1
+    target.data = data
+    target.save(update_fields=['data'])
+    tombstone(source, merged_into=target.data['id'])
+    for alias in aliases:
+        tombstone(alias, merged_into=target.data['id'])
+    edge.audit(installation, 'edge.person_merged', principal=principal,
+               target=source.data['id'], reason='merged-into:' + target.data['id'])
+    return {'person': person_values(target.data), 'merged_person_id': source.data['id']}
+
+
 @transaction.atomic
 def delete(installation, principal, person_id, value):
     fields(value, {'expected_revision'}, {'expected_revision'})
@@ -431,7 +502,7 @@ def match_person(records, update, *, exclude=None):
         data = record.data
         if (data['id'] == exclude or data['deleted'] or data.get('merged_into')
                 or data['embedding_model'] != update['embedding_model'] or not data['embeddings']
-                or not coherent(data['embeddings'])):
+                or not (data.get('manual_identity_confirmed') is True or coherent(data['embeddings']))):
             continue
         # Every incoming representative must support the same identity; one
         # matching vector cannot import unrelated faces into a canonical row.
@@ -455,10 +526,13 @@ def tombstone(record, *, merged_into=None):
 
 
 def merge_records(dataset, left, right, now):
-    """Keep named identities, then the oldest canonical UUID. Never merge names."""
+    """Retain human authority before choosing the oldest ordinary identity."""
     if left.data['named'] and right.data['named']:
         raise edge.Conflict('Separately named identities cannot be automatically merged.')
-    target, old = sorted((left, right), key=lambda row: (not row.data['named'], row.pk))
+    if all(row.data['named'] or row.data.get('manual_identity_confirmed') is True for row in (left, right)):
+        raise edge.Conflict('Separately confirmed identities cannot be automatically merged.')
+    target, old = sorted((left, right), key=lambda row: (
+        not row.data['named'], row.data.get('manual_identity_confirmed') is not True, row.pk))
     update = right.data if target is left else left.data
     data = merge_data(target.data, update, source_ids(old.data), now)
     save_data(target, data)
@@ -530,12 +604,14 @@ def sync(credential, value):
                 include.add(record.data['merged_into'])
             continue
         if (not coherent(update['embeddings']) and not update.get('legacy_name')
-                and not (record is not None and record.data['named'])):
+                and not (record is not None and (record.data['named']
+                         or record.data.get('manual_identity_confirmed') is True))):
             deferred.append({'id': update['id'], 'reason': 'ambiguous_match'})
             continue
         # Legacy named imports preserve their own identity; a device cannot
         # silently merge two labels or rename the existing Core authority.
-        target, reason = (None, None) if update.get('legacy_name') or record and record.data['named'] else match_person(
+        target, reason = (None, None) if update.get('legacy_name') or record and (
+            record.data['named'] or record.data.get('manual_identity_confirmed') is True) else match_person(
             list(dataset.records.all()), update, exclude=update['id'])
         if reason:
             deferred.append({'id': update['id'], 'reason': reason})
@@ -618,7 +694,11 @@ def plan_cleanup(installation, principal, person_ids, *, clear_unknown=True):
             if reason or target is None:
                 deferred.append({'id': person_id, 'reason': reason or 'no_confident_match'})
                 continue
-            keep, old = sorted((row, target), key=lambda item: (not item.data['named'], item.pk))
+            if all(item.data['named'] or item.data.get('manual_identity_confirmed') is True for item in (row, target)):
+                deferred.append({'id': person_id, 'reason': 'ambiguous_match'})
+                continue
+            keep, old = sorted((row, target), key=lambda item: (
+                not item.data['named'], item.data.get('manual_identity_confirmed') is not True, item.pk))
             if old.event_id not in ids:
                 deferred.append({'id': person_id, 'reason': 'outside_reviewed_selection'})
                 continue
