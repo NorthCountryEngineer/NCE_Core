@@ -460,3 +460,66 @@ class EdgePeopleTests(TestCase):
         self.assertTrue(person['named'])
         self.assertEqual(person['name'], 'Preserved label')
         self.assertEqual(response.json()['accepted'], [value['id']])
+
+    def test_pull_page_includes_alias_target_from_an_earlier_page(self):
+        first, alias = observed(), observed()
+        self.upload(first)
+        canonical = DataRecord.objects.get(event_id=first['id'])
+        alias['embeddings'] = first['embeddings']
+        self.upload(alias)
+        response = self.api('/agent/people/sync/', {'people':[], 'cursor':canonical.pk}, token=self.agent_token)
+        self.assertEqual(response.status_code, 200, response.content)
+        people = {item['id']:item for item in response.json()['people']}
+        self.assertEqual(set(people), {first['id'], alias['id']})
+        self.assertEqual(people[alias['id']]['merged_into'], first['id'])
+        self.assertFalse(people[first['id']]['deleted'])
+        self.assertEqual(response.json()['accepted'], [])
+
+    def test_alias_to_a_deleted_canonical_is_a_standalone_tombstone(self):
+        first, alias = observed(), observed()
+        self.upload(first)
+        alias['embeddings'] = first['embeddings']
+        self.upload(alias)
+        canonical = DataRecord.objects.get(event_id=first['id'])
+        deleted = self.api('/people/'+first['id']+'/',
+            {'expected_revision':canonical.data['revision']}, method='DELETE')
+        self.assertEqual(deleted.status_code, 200, deleted.content)
+        for updates in ([], [alias]):
+            response = self.api('/agent/people/sync/', {'people':updates, 'cursor':canonical.pk}, token=self.agent_token)
+            self.assertEqual(response.status_code, 200, response.content)
+            value = next(item for item in response.json()['people'] if item['id'] == alias['id'])
+            self.assertTrue(value['deleted'])
+            self.assertIsNone(value['merged_into'])
+            self.assertEqual(value['identity_hash'], edge_people.identity_hash(alias['id']))
+            self.assertEqual(value['samples'], [])
+            self.assertEqual(value['embeddings'], [])
+        # The API projection does not erase durable lineage in the stored alias.
+        self.assertEqual(DataRecord.objects.get(event_id=alias['id']).data['merged_into'], first['id'])
+
+    def test_agent_page_and_accepted_alias_closure_fit_existing_response_limit(self):
+        now = timezone.now()
+        canonical = [observed(images=False) for _ in range(50)]
+        DataRecord.objects.bulk_create([DataRecord(dataset=edge_people.registry(self.installation, create=True),
+            event_id=item['id'], data=edge_people.new_data(item,self.device,now)) for item in canonical])
+        dataset = edge_people.registry(self.installation)
+        cursor = dataset.records.order_by('-pk').first().pk
+        aliases = []
+        for original in canonical[:edge_people.AGENT_PAGE_SIZE]:
+            item = observed(images=False)
+            data = edge_people.new_data(item,self.device,now)
+            data.update(deleted=True, embeddings=[], merged_into=original['id'],
+                        identity_hash=edge_people.identity_hash(original['id']))
+            aliases.append(DataRecord(dataset=dataset,event_id=item['id'],data=data))
+        DataRecord.objects.bulk_create(aliases)
+        updates = []
+        for original in canonical[edge_people.AGENT_PAGE_SIZE:]:
+            item = observed(images=False); item['embeddings'] = original['embeddings']; updates.append(item)
+        response = self.api('/agent/people/sync/', {'people':updates,'cursor':cursor}, token=self.agent_token)
+        self.assertEqual(response.status_code, 200, response.content)
+        body = response.json()
+        self.assertEqual(len(body['people']), 100)
+        self.assertLessEqual(len(body['people']), 105)
+        self.assertEqual(len(body['accepted']), 5)
+        self.assertTrue(body['has_more'])
+        live = {item['id'] for item in body['people'] if not item['deleted']}
+        self.assertTrue(all(item['merged_into'] in live for item in body['people'] if item['merged_into']))
