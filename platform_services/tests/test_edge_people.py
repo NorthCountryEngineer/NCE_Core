@@ -2,7 +2,9 @@ import base64
 from copy import deepcopy
 from datetime import timedelta
 import hashlib
+from itertools import count
 import json
+import math
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
@@ -21,6 +23,7 @@ from . import test_edge
 
 
 JPEG = base64.b64decode('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAIAAgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAABf/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AJkAMYf/2Q==')
+VECTORS = count()
 
 
 def sample(raw=JPEG, identity=None):
@@ -30,8 +33,12 @@ def sample(raw=JPEG, identity=None):
 
 def observed(identity=None, *, images=True):
     now = timezone.now().isoformat()
-    return {'id': str(identity or uuid4()), 'first_seen': now, 'last_seen': now,
-            'samples': [sample()] if images else [], 'embeddings': [[1.0]+[0.0]*127],
+    person_id = str(identity or uuid4())
+    # Orthogonal synthetic identities avoid random near-threshold test matches.
+    basis = next(VECTORS) % 128
+    vector = [(1 if (index & basis).bit_count() % 2 == 0 else -1) / math.sqrt(128) for index in range(128)]
+    return {'id': person_id, 'first_seen': now, 'last_seen': now,
+            'samples': [sample()] if images else [], 'embeddings': [vector],
             'embedding_model': 'sface-v1'}
 
 
@@ -98,7 +105,7 @@ class EdgePeopleTests(TestCase):
         record.refresh_from_db()
         self.assertEqual(len(record.data['samples']), 1)
         self.assertEqual(record.data['last_seen'], value['last_seen'])
-        value['embeddings'] = [[1.0]+[1e-8]*127]
+        value['embeddings'] = [[number+1e-8 for number in original['embeddings'][0]]]
         self.assertEqual(self.upload(value).status_code, 200)
         record.refresh_from_db()
         self.assertEqual(record.data['embeddings'], original['embeddings'])
@@ -185,15 +192,15 @@ class EdgePeopleTests(TestCase):
         self.assertEqual(self.api('/agent/people/sync/', request, token=self.agent_token).status_code, 400)
         self.assertEqual(self.api('/agent/people/sync/', token=self.agent_token, raw=b' '*(edge_people.MAX_REQUEST+1)).status_code, 400)
 
-    def test_samples_are_additive_immutable_and_bounded(self):
+    def test_samples_are_content_deduplicated_immutable_and_bounded(self):
         value=observed()
         self.upload(value)
         value['samples']=[sample(),sample()]
         self.assertEqual(self.upload(value).status_code, 200)
         record=DataRecord.objects.get(event_id=value['id'])
-        self.assertEqual(len(record.data['samples']), 3)
+        self.assertEqual(len(record.data['samples']), 1)
         value['samples']=[sample()]
-        self.assertEqual(self.upload(value).status_code, 400)
+        self.assertEqual(self.upload(value).status_code, 200)
         original=record.data['samples'][0]
         replacement=sample(JPEG[:2]+b'\xff\xfe\x00\x03x'+JPEG[2:], original['id'])
         value['samples']=[replacement]
@@ -202,7 +209,7 @@ class EdgePeopleTests(TestCase):
         self.assertEqual(record.data['samples'][0], original)
 
     def test_pagination_accepted_rows_and_tombstone_cache(self):
-        values=[observed(images=False) for _ in range(3)]
+        values=[observed() for _ in range(3)]
         self.assertEqual(self.api('/agent/people/sync/', {'people':values}, token=self.agent_token).status_code, 200)
         first=self.api('/people/?limit=1', method='GET').json()
         second=self.api('/people/?limit=1&after='+str(first['next_cursor']), method='GET').json()
@@ -224,7 +231,7 @@ class EdgePeopleTests(TestCase):
             self.assertEqual(self.api(path,method='GET').status_code,400)
 
     def test_registry_capacity_includes_tombstones_and_owner_is_immutable(self):
-        value=observed(images=False)
+        value=observed()
         self.upload(value)
         record=DataRecord.objects.get(event_id=value['id'])
         template=record.data
@@ -233,7 +240,7 @@ class EdgePeopleTests(TestCase):
             identity=str(uuid4());data={**template,'id':identity,'deleted':True,'samples':[],'embeddings':[]}
             rows.append(DataRecord(dataset=record.dataset,event_id=identity,data=data))
         DataRecord.objects.bulk_create(rows)
-        full=self.upload(observed(images=False))
+        full=self.upload(observed())
         self.assertEqual(full.status_code,409)
         self.assertEqual(full.json()['error'],'people_registry_full')
         self.assertEqual(record.dataset.records.count(),500)
@@ -275,3 +282,181 @@ class EdgePeopleTests(TestCase):
             with self.assertRaises(PermissionDenied):bridge(request,contract)
         with self.assertRaises(PermissionDenied):require_access(self.principal,pipeline,'workflow.execute')
         self.assertEqual(DataRecord.objects.filter(dataset=dataset).count(),1)
+
+    def test_cross_device_reconciliation_keeps_uuid_alias_and_canonical_hash(self):
+        first = observed()
+        self.upload(first)
+        other, _, code = edge.create_enrollment(self.installation, self.principal, 'Second robot')
+        _, _, token = edge.enroll(code, 'Second robot', '0.1.0', {})
+        incoming = observed()
+        incoming['embeddings'] = first['embeddings']
+        incoming['identity_hash'] = edge_people.identity_hash(incoming['id'])
+        response = self.upload(incoming, token=token)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()['accepted'], [incoming['id']])
+        rows = {person['id']: person for person in response.json()['people']}
+        self.assertTrue(rows[incoming['id']]['deleted'])
+        self.assertEqual(rows[incoming['id']]['merged_into'], first['id'])
+        self.assertEqual(rows[first['id']]['identity_hash'], edge_people.identity_hash(first['id']))
+        self.assertEqual(rows[incoming['id']]['identity_hash'], rows[first['id']]['identity_hash'])
+        self.assertEqual(set(rows[first['id']]['source_device_ids']), {str(self.device.pk), str(other.pk)})
+        self.assertEqual(len(self.api('/people/', method='GET').json()['people']), 1)
+        # A lost acknowledgment cannot recreate an alias or append its photo.
+        self.assertEqual(self.upload(incoming, token=token).json()['accepted'], [incoming['id']])
+        self.assertEqual(DataRecord.objects.count(), 2)
+        target = DataRecord.objects.get(event_id=first['id'])
+        self.assertEqual(len(target.data['samples']), 1)
+
+    def test_hash_lookup_and_malformed_or_wrong_input_hash(self):
+        value = observed()
+        created = self.upload(value).json()['people'][0]
+        key = created['identity_hash']
+        renamed = self.api('/people/'+key+'/', {'name':'Known', 'expected_revision':1}, method='PATCH')
+        self.assertEqual(renamed.status_code, 200, renamed.content)
+        self.assertEqual(renamed.json()['person']['id'], value['id'])
+        self.assertEqual(renamed.json()['person']['identity_hash'], key)
+        value['identity_hash'] = '0'*64
+        self.assertEqual(self.upload(value).status_code, 400)
+        self.assertEqual(self.api('/people/not-an-identity/', {'expected_revision':1}, method='DELETE').status_code, 400)
+
+    def test_unknown_matches_named_but_separate_named_records_never_merge(self):
+        named = observed()
+        named['legacy_name'] = 'First label'
+        self.upload(named)
+        unknown = observed()
+        unknown['embeddings'] = named['embeddings']
+        result = self.upload(unknown).json()
+        rows = {person['id']: person for person in result['people']}
+        self.assertEqual(rows[named['id']]['name'], 'First label')
+        self.assertTrue(rows[unknown['id']]['deleted'])
+        other_named = observed()
+        other_named.update(embeddings=named['embeddings'], legacy_name='Separate label')
+        self.assertEqual(self.upload(other_named).status_code, 200)
+        people = self.api('/people/', method='GET').json()['people']
+        self.assertEqual({person['name'] for person in people}, {'First label', 'Separate label'})
+
+    def test_ambiguous_matching_defers_without_new_row_or_acknowledgement(self):
+        first, second = observed(), observed()
+        first.update(legacy_name='First', embeddings=[[1.] + [0.]*127])
+        second.update(legacy_name='Second', embeddings=[[1.] + [0.]*127])
+        self.upload(first); self.upload(second)
+        unknown = observed()
+        unknown['embeddings'] = first['embeddings']
+        result = self.upload(unknown)
+        self.assertEqual(result.status_code, 200, result.content)
+        self.assertEqual(result.json()['accepted'], [])
+        self.assertEqual(result.json()['deferred'], [{'id':unknown['id'], 'reason':'ambiguous_match'}])
+        self.assertEqual(DataRecord.objects.count(), 2)
+
+    def test_body_only_and_image_free_novel_entries_are_deferred(self):
+        one, two = observed(), observed()
+        one['embeddings'] = []; two['embeddings'] = []
+        for value in (one, two, observed(images=False)):
+            result = self.upload(value).json()
+            self.assertEqual(result['accepted'], [])
+            self.assertEqual(len(result['deferred']), 1)
+        self.assertEqual(len(self.api('/people/', method='GET').json()['people']), 0)
+
+    def test_all_contributor_permissions_protect_reconciled_identity(self):
+        first = observed()
+        self.upload(first)
+        other, _, code = edge.create_enrollment(self.installation, self.principal, 'Restricted robot')
+        _, _, token = edge.enroll(code, 'Restricted robot', '0.1.0', {})
+        tag = PermissionTag.objects.create(organization=self.organization, slug='second-private', name='Private', allow_workloads=True)
+        other.permission_tags.add(tag)
+        incoming = observed(); incoming['embeddings'] = first['embeddings']
+        response = self.upload(incoming, token=token)
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(self.api('/people/', token=self.reader_token, method='GET').json()['people'], [])
+        photo = '/people/'+first['id']+'/samples/'+first['samples'][0]['id']+'/'
+        self.assertEqual(self.api(photo, token=self.reader_token, method='GET').status_code, 403)
+
+    def test_cleanup_is_reviewed_idempotent_preserves_named_and_stops_replay(self):
+        named, unknown = observed(), observed()
+        named['legacy_name'] = 'Keep this person'
+        self.upload(named); self.upload(unknown)
+        before = deepcopy(DataRecord.objects.get(event_id=named['id']).data)
+        plan = edge_people.plan_cleanup(self.installation, self.principal, [unknown['id']], clear_unknown=True)
+        self.assertNotIn('Keep this person', json.dumps(plan))
+        self.assertNotIn('jpeg_base64', json.dumps(plan))
+        self.assertFalse(DataRecord.objects.get(event_id=unknown['id']).data['deleted'])
+        result = edge_people.apply_cleanup(self.installation, self.principal, plan)
+        self.assertEqual(result, {'merged':0, 'cleared':1, 'already_applied':False})
+        self.assertTrue(edge_people.apply_cleanup(self.installation, self.principal, plan)['already_applied'])
+        self.assertEqual(DataRecord.objects.get(event_id=named['id']).data, before)
+        replay = self.upload(unknown).json()['people']
+        erased = next(row for row in replay if row['id'] == unknown['id'])
+        self.assertTrue(erased['deleted']); self.assertEqual(erased['samples'], []); self.assertEqual(erased['embeddings'], [])
+        self.assertEqual(DataRecord.objects.count(), 2)
+
+    def test_cleanup_rejects_concurrent_rename_changed_plan_and_wrong_tenant(self):
+        unknown = observed(); self.upload(unknown)
+        plan = edge_people.plan_cleanup(self.installation, self.principal, [unknown['id']])
+        changed = deepcopy(plan); changed['actions'] = []
+        with self.assertRaises(ValidationError): edge_people.apply_cleanup(self.installation, self.principal, changed)
+        with self.assertRaises(PermissionDenied): edge_people.apply_cleanup(self.other_installation, self.principal, plan)
+        self.api('/people/'+unknown['id']+'/', {'name':'Named meanwhile', 'expected_revision':1}, method='PATCH')
+        with self.assertRaises(edge.Conflict): edge_people.apply_cleanup(self.installation, self.principal, plan)
+        self.assertTrue(DataRecord.objects.get(event_id=unknown['id']).data['named'])
+
+    def test_reconcile_only_plan_merges_unknown_without_clearing_other_people(self):
+        first, second = observed(), observed()
+        self.upload(first); self.upload(second)
+        record = DataRecord.objects.get(event_id=second['id'])
+        record.data['embeddings'] = first['embeddings']; record.save(update_fields=['data'])
+        plan = edge_people.plan_cleanup(self.installation, self.principal, [first['id'], second['id']], clear_unknown=False)
+        self.assertEqual(len(plan['actions']), 1)
+        self.assertEqual(edge_people.apply_cleanup(self.installation, self.principal, plan)['merged'], 1)
+        self.assertEqual(len(self.api('/people/', method='GET').json()['people']), 1)
+
+    def test_inconsistent_vectors_do_not_create_or_poison_identity(self):
+        value = observed()
+        value['embeddings'] = [[1.] + [0.]*127, [0., 1.] + [0.]*126]
+        result = self.upload(value).json()
+        self.assertEqual(result['accepted'], [])
+        self.assertEqual(result['deferred'], [{'id':value['id'], 'reason':'ambiguous_match'}])
+        self.assertEqual(DataRecord.objects.count(), 0)
+
+    def test_merged_alias_cannot_edit_canonical_using_stale_revision(self):
+        first, second = observed(), observed()
+        self.upload(first)
+        second['embeddings'] = first['embeddings']
+        self.upload(second)
+        for key in (second['id'], edge_people.identity_hash(second['id'])):
+            response = self.api('/people/'+key+'/', {'name':'Unexpected', 'expected_revision':2}, method='PATCH')
+            self.assertEqual(response.status_code, 409)
+        self.assertFalse(DataRecord.objects.get(event_id=first['id']).data['named'])
+
+    def test_tombstone_and_canonical_are_included_after_their_cursor_page(self):
+        first, second = observed(), observed()
+        self.upload(first)
+        original = DataRecord.objects.get(event_id=first['id'])
+        second['embeddings'] = first['embeddings']
+        response = self.api('/agent/people/sync/', {'people':[second], 'cursor':original.pk}, token=self.agent_token)
+        self.assertEqual({item['id'] for item in response.json()['people']}, {first['id'], second['id']})
+
+    def test_uncertain_similarity_does_not_create_duplicate(self):
+        first = observed(); first['embeddings'] = [[1.] + [0.]*127]
+        self.upload(first)
+        incoming = observed(); incoming['embeddings'] = [[.49, math.sqrt(1-.49**2)] + [0.]*126]
+        result = self.upload(incoming).json()
+        self.assertEqual(result['accepted'], [])
+        self.assertEqual(result['deferred'], [{'id':incoming['id'], 'reason':'ambiguous_match'}])
+        self.assertEqual(DataRecord.objects.count(), 1)
+
+    def test_known_face_without_new_image_can_reconcile(self):
+        first = observed(); self.upload(first)
+        incoming = observed(images=False); incoming['embeddings'] = first['embeddings']
+        result = self.upload(incoming).json()
+        self.assertEqual(result['accepted'], [incoming['id']])
+        self.assertEqual(DataRecord.objects.filter(data__deleted=False).count(), 1)
+
+    def test_legacy_named_import_is_preserved_without_reliable_face_features(self):
+        value = observed(images=False)
+        value.update(legacy_name='Preserved label', embeddings=[[1.] + [0.]*127, [0., 1.] + [0.]*126])
+        response = self.upload(value)
+        self.assertEqual(response.status_code, 200, response.content)
+        person = response.json()['people'][0]
+        self.assertTrue(person['named'])
+        self.assertEqual(person['name'], 'Preserved label')
+        self.assertEqual(response.json()['accepted'], [value['id']])
