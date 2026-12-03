@@ -22,7 +22,7 @@
 <header class="platform-banner">
   <a class="skip-link" href="#main-content">Skip to main content</a>
   <div class="platform-menu">
-  <div class="platform-identity"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><strong>{{ product_name }}{% if brand_organization %} · {{ brand_organization.name }}{% endif %}</strong></div>
+  <div class="platform-identity"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>{% block platform_identity_name %}<strong>{{ product_name }}{% if brand_organization %} · {{ brand_organization.name }}{% endif %}</strong>{% endblock %}</div>
   {% if user.is_authenticated %}
     {% if user.is_developer %}<span class="status-label">Developer</span>{% endif %}
     <a href="{% url 'home' %}">Organizations</a>
