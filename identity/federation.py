@@ -18,6 +18,7 @@ from django.core.exceptions import ValidationError
 from django.http import HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils.functional import cached_property
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET
@@ -142,10 +143,29 @@ class ProviderLoginView(LoginView):
     template_name = "registration/login.html"
     authentication_form = CoreAuthenticationForm
 
+    @cached_property
+    def branding(self):
+        from .branding import context as brand
+
+        return brand(self.request)
+
+    def is_public_entry(self):
+        return (
+            self.request.GET.get("entry") == "public"
+            and not self.request.GET.get("organization")
+            and not self.branding["app_auth"]
+            and not self.branding["brand_organization"]
+        )
+
+    def get(self, request, *args, **kwargs):
+        if request.user.is_authenticated and self.is_public_entry():
+            destination = self.get_success_url()
+            return redirect(self.get_default_redirect_url() if destination == request.path else destination)
+        return super().get(request, *args, **kwargs)
+
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        from .branding import context as brand
-        organization = brand(self.request)["brand_organization"]
+        organization = self.branding["brand_organization"]
         slug = self.request.GET.get("organization")
         providers = IdentityProvider.objects.filter(active=True, organization__active=True)
         if organization:
@@ -153,6 +173,7 @@ class ProviderLoginView(LoginView):
         elif slug:
             providers = providers.filter(organization__slug=slug)
         context["identity_providers"] = providers.select_related("organization")
+        context["public_login_entry"] = self.is_public_entry()
         return context
 
 

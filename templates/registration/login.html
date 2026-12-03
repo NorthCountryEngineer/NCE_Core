@@ -1,9 +1,10 @@
 {% extends auth_base_template|default:"identity/base.html" %}
 {% block title %}Sign in to {% if app_auth %}{{ app_auth.name }}{% else %}{{ product_name }}{% endif %}{% endblock %}
 {% block body_class %}auth-page{% endblock %}
+{% block platform_identity_name %}{% if not public_login_entry %}{{ block.super }}{% endif %}{% endblock %}
 {% block content %}
 <section class="auth-window">
-  <h1>Sign in to {% if app_auth %}{{ app_auth.name }}{% else %}{{ product_name }}{% endif %}</h1>
+  <h1{% if public_login_entry %} class="sr-only"{% endif %}>Sign in to {% if app_auth %}{{ app_auth.name }}{% else %}{{ product_name }}{% endif %}</h1>
   {% for provider in identity_providers %}<form class="provider-signin" method="get" action="{% url 'provider_begin' provider.pk %}">
     <input type="hidden" name="next" value="{{ next }}">
     <button type="submit">Sign in with {{ provider.name }} · {{ provider.organization.name }}</button>

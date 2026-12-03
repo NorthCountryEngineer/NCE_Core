@@ -55,6 +55,47 @@ class BrowserFormSecurityTests(TestCase):
         self.assertEqual(self.post_form("/onboarding/", data, new_token).status_code, 302)
         self.assertTrue(Organization.objects.filter(slug="browser-sandbox").exists())
 
+    def test_public_entry_keeps_only_logo_and_uses_protected_login_form(self):
+        path = "/accounts/login/?entry=public"
+        response = self.browser.get(path, HTTP_HOST=self.host)
+        self.assertContains(response, 'class="brand-mark"')
+        self.assertContains(response, '<h1 class="sr-only">Sign in to Core Platform</h1>')
+        self.assertNotContains(response, "<strong>Core Platform</strong>")
+        self.assertContains(response, 'name="username"')
+        self.assertContains(response, 'name="password"')
+        self.assertIn("no-store", response["Cache-Control"])
+
+        credentials = {"username": self.admin.email, "password": self.password}
+        response = self.browser.post(path, credentials, HTTP_HOST=self.host, HTTP_ORIGIN=self.origin)
+        self.assertEqual(response.status_code, 403)
+        token = self.browser.cookies["csrftoken"].value
+        response = self.post_form(path, {**credentials, "password": "wrong-password"}, token)
+        self.assertContains(response, 'class="errorlist nonfield"')
+        self.assertContains(response, '<h1 class="sr-only">Sign in to Core Platform</h1>')
+        response = self.post_form(path, credentials, token)
+        self.assertRedirects(response, "/", fetch_redirect_response=False)
+
+    def test_public_entry_redirects_signed_in_visitors_to_safe_destinations(self):
+        self.browser.force_login(self.admin)
+        for next_path, expected in (
+            ("", "/"),
+            ("/onboarding/", "/onboarding/"),
+            ("https://untrusted.example.test/", "/"),
+            ("/accounts/login/", "/"),
+        ):
+            with self.subTest(next_path=next_path):
+                response = self.browser.get(
+                    "/accounts/login/", {"entry": "public", "next": next_path}, HTTP_HOST=self.host,
+                )
+                self.assertRedirects(response, expected, fetch_redirect_response=False)
+
+    def test_default_and_organization_login_keep_visible_headings(self):
+        for path in ("/accounts/login/", "/accounts/login/?entry=public&organization=inviting"):
+            with self.subTest(path=path):
+                response = self.browser.get(path, HTTP_HOST=self.host)
+                self.assertContains(response, "<strong>Core Platform</strong>")
+                self.assertContains(response, "<h1>Sign in to Core Platform</h1>")
+
     def test_null_and_foreign_origins_remain_rejected(self):
         token = self.get_form("/accounts/login/")
         for origin in ("null", "https://attacker.example.test", "http://127.0.0.1:8000"):
