@@ -10,7 +10,9 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import connection
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from identity.access import Principal, require_access
@@ -60,6 +62,95 @@ class EdgePeopleTests(TestCase):
 
     def upload(self, person, **kwargs):
         return self.api('/agent/people/sync/', {'people': [person]}, token=kwargs.get('token', self.agent_token))
+
+    def conditional_sample(self, person, sample_id, etag, token=None):
+        return self.client.get('/api/edge/v1/people/'+person+'/samples/'+sample_id+'/', secure=True,
+            HTTP_AUTHORIZATION='Bearer '+(token or self.user_token), HTTP_IF_NONE_MATCH=etag)
+
+    def test_people_read_query_count_does_not_scale_with_shared_device_or_tombstones(self):
+        first = observed(); self.upload(first)
+        with CaptureQueriesContext(connection) as one:
+            response = self.api('/people/', method='GET')
+        self.assertEqual(response.status_code, 200)
+        dataset = edge_people.registry(self.installation)
+        additions = []
+        for index in range(30):
+            value = observed()
+            data = edge_people.new_data(value, self.device, timezone.now())
+            if index >= 12: data.update(deleted=True, samples=[], embeddings=[])
+            additions.append(DataRecord(dataset=dataset, event_id=value['id'], data=data))
+        DataRecord.objects.bulk_create(additions)
+        with CaptureQueriesContext(connection) as many:
+            response = self.api('/people/', method='GET')
+        self.assertEqual(len(response.json()['people']), 13)
+        self.assertLessEqual(len(many), len(one) + 3, (len(one), len(many)))
+        reads = [item['sql'] for item in many if 'platform_services_datarecord' in item['sql']]
+        self.assertTrue(reads)
+        self.assertTrue(all('jpeg_base64' not in sql for sql in reads))
+        self.assertNotIn('embeddings', json.dumps(response.json()))
+
+    def test_sample_etag_revalidates_authority_and_avoids_body_work(self):
+        value = observed(); self.upload(value)
+        url = '/people/'+value['id']+'/samples/'+value['samples'][0]['id']+'/'
+        initial = self.api(url, method='GET')
+        etag = initial['ETag']
+        self.assertEqual(etag, '"'+value['samples'][0]['sha256']+'"')
+        self.assertEqual(initial['Cache-Control'], 'private, no-store')
+        with patch('platform_services.edge_people._sample_content', side_effect=AssertionError('304 read JPEG bytes')):
+            result = self.conditional_sample(value['id'], value['samples'][0]['id'], 'W/'+etag)
+        self.assertEqual(result.status_code, 304)
+        self.assertEqual(result.content, b'')
+        self.assertEqual(result['ETag'], etag)
+        self.assertIn('Authorization', result['Vary'])
+        self.admin_evidence.revoked = True
+        self.admin_evidence.save(update_fields=['revoked'])
+        self.assertEqual(self.conditional_sample(value['id'], value['samples'][0]['id'], etag).status_code, 401)
+
+    def test_cached_sample_still_checks_tags_other_tenants_and_deletion(self):
+        value = observed(); self.upload(value)
+        sample_id = value['samples'][0]['id']
+        etag = self.api('/people/'+value['id']+'/samples/'+sample_id+'/', method='GET')['ETag']
+        self.assertEqual(self.conditional_sample(value['id'], sample_id, etag, self.reader_token).status_code, 304)
+        tag = PermissionTag.objects.create(organization=self.organization, slug='private-cache', name='Private')
+        self.device.permission_tags.add(tag)
+        self.assertEqual(self.conditional_sample(value['id'], sample_id, etag, self.reader_token).status_code, 403)
+        other = self.oauth(self.admin, self.other_app, self.admin_evidence)
+        self.assertEqual(self.conditional_sample(value['id'], sample_id, etag, other).status_code, 404)
+        self.device.permission_tags.remove(tag)
+        row = DataRecord.objects.get(event_id=value['id'])
+        edge_people.delete(self.installation, self.principal, value['id'], {'expected_revision':row.data['revision']})
+        self.assertEqual(self.conditional_sample(value['id'], sample_id, etag).status_code, 404)
+
+    def test_hash_sample_lookup_and_merge_revalidation_keep_canonical_identity(self):
+        one, two = observed(), observed()
+        one['legacy_name']='Old';two['legacy_name']='New'
+        self.upload(one);self.upload(two)
+        first = DataRecord.objects.get(event_id=one['id']); target = DataRecord.objects.get(event_id=two['id'])
+        old_hash = edge_people.identity_hash(one['id'])
+        result = self.api('/people/'+old_hash+'/samples/'+one['samples'][0]['id']+'/', method='GET')
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.human_merge(first, target).status_code, 200)
+        self.assertEqual(self.conditional_sample(old_hash, one['samples'][0]['id'], result['ETag']).status_code, 404)
+        canonical = self.api('/people/'+old_hash+'/samples/'+two['samples'][0]['id']+'/', method='GET')
+        self.assertEqual(canonical.status_code, 200)
+        self.assertEqual(edge_people.record_for(self.installation, old_hash).event_id, two['id'])
+
+    def test_sample_byte_cache_is_bounded_and_expires(self):
+        edge_people._sample_cache.clear(); edge_people._sample_cache_size = 0
+        values = [observed() for _ in range(3)]
+        for value in values: self.upload(value)
+        try:
+            with patch('platform_services.edge_people.SAMPLE_CACHE_BYTES', 2*len(JPEG)), \
+                 patch('platform_services.edge_people.time.monotonic', return_value=0):
+                for value in values:
+                    self.assertEqual(edge_people.sample_bytes(self.installation,self.principal,value['id'],value['samples'][0]['id'])[0],JPEG)
+            self.assertEqual(len(edge_people._sample_cache), 2)
+            self.assertEqual(edge_people._sample_cache_size, 2*len(JPEG))
+            with patch('platform_services.edge_people.time.monotonic', return_value=301):
+                edge_people.sample_bytes(self.installation,self.principal,values[0]['id'],values[0]['samples'][0]['id'])
+            self.assertEqual(len(edge_people._sample_cache), 1)
+        finally:
+            edge_people._sample_cache.clear(); edge_people._sample_cache_size = 0
 
     def test_upload_list_sample_and_agent_page_have_separate_private_shapes(self):
         value = observed()

@@ -1,11 +1,14 @@
 """Bounded, tenant-local robot people registry. Never logs biometric payloads."""
 import base64
+from collections import OrderedDict
 from copy import deepcopy
 from datetime import timedelta, timezone as datetime_timezone
 import hashlib
 import json
 import math
 import re
+import threading
+import time
 from uuid import UUID
 
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -15,6 +18,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from identity.models import AuditEvent, Organization
+from identity.policy_evaluation import policy_evaluation
 from . import edge
 from .edge_models import EdgeDevice
 from .models import DataRecord, Dataset
@@ -36,6 +40,12 @@ PAGE_SIZE = 50
 AGENT_PAGE_SIZE = 45  # Page + five accepted aliases + their roots stays below 105.
 MAX_REQUEST = 1024 * 1024
 SEEN_INTERVAL = timedelta(hours=1)
+SAMPLE_CACHE_BYTES = 8 * 1024 * 1024
+SAMPLE_CACHE_ENTRIES = 256
+SAMPLE_CACHE_SECONDS = 300
+_sample_cache = OrderedDict()
+_sample_cache_lock = threading.Lock()
+_sample_cache_size = 0
 
 
 class RegistryFull(edge.Conflict):
@@ -241,29 +251,47 @@ def registry(installation, *, create=False, lock=False):
 
 
 def person_values(data, *, agent=False):
-    data = canonical_values(data)
     value = {key: data[key] for key in ('id', 'name', 'revision', 'first_seen', 'last_seen',
                                       'last_synced_at', 'source_device_id', 'named', 'deleted')}
-    value.update(identity_hash=data['identity_hash'], merged_into=data['merged_into'],
-                 source_device_ids=data['source_device_ids'])
+    value.update(identity_hash=identity_hash(data.get('merged_into') or data['id']),
+                 merged_into=data.get('merged_into'), source_device_ids=source_ids(data))
     value['samples'] = [{key: sample[key] for key in ('id', 'sha256', 'width', 'height')}
-                        for sample in data['samples']]
+                        for sample in data['samples'][:MAX_SAMPLES]]
     value['face_ready'] = bool(data['embeddings'])
     if agent:
-        value.update(embeddings=data['embeddings'], embedding_model=data['embedding_model'])
+        value.update(embeddings=deepcopy(data['embeddings']), embedding_model=data['embedding_model'])
     return value
 
 
-def authorize_record(installation, principal, record, permission='device-read'):
+def authorize_record(installation, principal, record, permission='device-read', *, devices=None):
     if record.data.get('installation_id') != str(installation.pk):
         raise PermissionDenied
     for source_id in source_ids(record.data):
-        source = EdgeDevice.objects.filter(pk=source_id, installation=installation).first()
+        source = (devices.get(source_id) if devices is not None else
+                  EdgeDevice.objects.select_related('installation__organization', 'installation__service',
+                      'installation__package', 'environment__boundary_tag').filter(pk=source_id, installation=installation).first())
         if source is None:
             raise PermissionDenied
         edge.authorize(principal, installation, permission, resource=source)
 
 
+def _human_rows(rows, dataset):
+    """Project only public metadata, never transfer stored JPEGs/vectors from SQL."""
+    names = ('id', 'name', 'revision', 'first_seen', 'last_seen', 'last_synced_at',
+             'source_device_id', 'source_device_ids', 'installation_id', 'named', 'deleted', 'merged_into')
+    samples = ('id', 'sha256', 'width', 'height')
+    selected = ['pk', 'event_id', *('data__' + name for name in names),
+                *('data__samples__0__' + name for name in samples), 'data__embeddings__0__0']
+    for value in rows.values(*selected):
+        data = {name: value['data__' + name] for name in names}
+        if data['source_device_ids'] is None: data.pop('source_device_ids')
+        data['samples'] = ([{name: value['data__samples__0__' + name] for name in samples}]
+                           if value['data__samples__0__id'] is not None else [])
+        data['embeddings'] = [True] if value['data__embeddings__0__0'] is not None else []
+        yield DataRecord(pk=value['pk'], dataset=dataset, event_id=value['event_id'], data=data)
+
+
+@policy_evaluation()
 def list_people(installation, principal, after=None, limit=PAGE_SIZE):
     edge.authorize(principal, installation)
     after = cursor_value(after)
@@ -272,20 +300,24 @@ def list_people(installation, principal, after=None, limit=PAGE_SIZE):
     dataset = registry(installation)
     if dataset is None:
         return {'people': [], 'next_cursor': None, 'limit': limit, 'max_limit': PAGE_SIZE}
-    rows = list(dataset.records.filter(pk__gt=after).order_by('pk')[:limit+1])
+    rows = list(_human_rows(dataset.records.filter(pk__gt=after).order_by('pk')[:limit+1], dataset))
+    sources = {source for row in rows[:limit] if not row.data['deleted'] for source in source_ids(row.data)}
+    devices = {str(device.pk): device for device in EdgeDevice.objects.filter(pk__in=sources, installation=installation)
+        .select_related('installation__organization', 'installation__service', 'installation__package', 'environment__boundary_tag')}
     people = []
     for row in rows[:limit]:
+        if row.data['deleted']:
+            continue
         try:
-            authorize_record(installation, principal, row)
+            authorize_record(installation, principal, row, devices=devices)
         except PermissionDenied:
             continue
-        if not row.data['deleted']:
-            people.append(person_values(row.data))
+        people.append(person_values(row.data))
     return {'people': people, 'next_cursor': rows[limit-1].pk if len(rows) > limit else None,
             'limit': limit, 'max_limit': PAGE_SIZE}
 
 
-def record_for(installation, person_id, *, lock=False, allow_alias=True):
+def record_for(installation, person_id, *, lock=False, allow_alias=True, metadata_only=False):
     dataset = registry(installation, lock=lock)
     rows = DataRecord.objects.filter(dataset=dataset, event_id=str(person_id)) if dataset else DataRecord.objects.none()
     if lock:
@@ -294,34 +326,73 @@ def record_for(installation, person_id, *, lock=False, allow_alias=True):
     if re.fullmatch('[0-9a-f]{64}', key):
         # At most 500 rows; keep the existing indexed UUID key and compatibility
         # aliases rather than changing the shared DataRecord table.
-        record = next((row for row in (dataset.records.all() if dataset else [])
-                       if identity_hash(row.data['id']) == key), None)
+        found = next((pk for pk, stored_id in (dataset.records.values_list('pk', 'data__id') if dataset else [])
+                      if identity_hash(stored_id) == key), None)
+        rows = DataRecord.objects.filter(dataset=dataset, pk=found) if found is not None else DataRecord.objects.none()
+        if lock: rows = rows.select_for_update()
     else:
         key = identifier(key)
         rows = DataRecord.objects.filter(dataset=dataset, event_id=key) if dataset else DataRecord.objects.none()
         if lock:
             rows = rows.select_for_update()
-        record = rows.first()
+    record = next(_human_rows(rows[:1], dataset), None) if metadata_only else rows.first()
     if record is None:
         raise Http404
     if record.data.get('merged_into'):
         if not allow_alias:
             raise edge.Conflict('Person was merged; refresh its canonical identity before editing.')
-        record = DataRecord.objects.filter(dataset=dataset, event_id=record.data['merged_into']).first()
+        rows = DataRecord.objects.filter(dataset=dataset, event_id=record.data['merged_into'])
+        if lock: rows = rows.select_for_update()
+        record = next(_human_rows(rows[:1], dataset), None) if metadata_only else rows.first()
         if record is None or record.data.get('merged_into'):
             raise edge.Conflict('Canonical identity is unavailable.')
     return record
 
 
-def sample_bytes(installation, principal, person_id, sample_id):
-    record = record_for(installation, person_id)
+@policy_evaluation()
+def sample_metadata(installation, principal, person_id, sample_id):
+    record = record_for(installation, person_id, metadata_only=True)
     authorize_record(installation, principal, record)
     if record.data['deleted']:
         raise Http404
     sample = next((item for item in record.data['samples'][:MAX_SAMPLES] if item['id'] == str(sample_id)), None)
     if sample is None:
         raise Http404
-    return base64.b64decode(sample['jpeg_base64']), sample['sha256']
+    return record, sample
+
+
+def _sample_content(installation, record, sample):
+    global _sample_cache_size
+    key = (str(installation.pk), record.pk, sample['id'], sample['sha256'])
+    now = time.monotonic()
+    with _sample_cache_lock:
+        for expired in [key for key, value in _sample_cache.items() if value[0] <= now]:
+            _sample_cache_size -= len(_sample_cache.pop(expired)[1])
+        found = _sample_cache.get(key)
+        if found is not None:
+            _sample_cache.move_to_end(key)
+            return found[1]
+    encoded = DataRecord.objects.filter(pk=record.pk, dataset_id=record.dataset_id,
+        data__deleted=False, data__samples__0__id=sample['id'], data__samples__0__sha256=sample['sha256'])
+    raw = encoded.values_list('data__samples__0__jpeg_base64', flat=True).first()
+    if raw is None: raise Http404
+    try: content = base64.b64decode(raw, validate=True)
+    except (ValueError, TypeError): raise ValidationError('Stored sample encoding is invalid.') from None
+    if not 1 <= len(content) <= MAX_JPEG or hashlib.sha256(content).hexdigest() != sample['sha256']:
+        raise ValidationError('Stored sample integrity check failed.')
+    with _sample_cache_lock:
+        prior = _sample_cache.pop(key, None)
+        if prior is not None: _sample_cache_size -= len(prior[1])
+        _sample_cache[key] = (now + SAMPLE_CACHE_SECONDS, content)
+        _sample_cache_size += len(content)
+        while _sample_cache_size > SAMPLE_CACHE_BYTES or len(_sample_cache) > SAMPLE_CACHE_ENTRIES:
+            _sample_cache_size -= len(_sample_cache.popitem(last=False)[1][1])
+    return content
+
+
+def sample_bytes(installation, principal, person_id, sample_id):
+    record, sample = sample_metadata(installation, principal, person_id, sample_id)
+    return _sample_content(installation, record, sample), sample['sha256']
 
 
 @transaction.atomic

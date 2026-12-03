@@ -86,10 +86,12 @@ def active_installation(installation):
 
 
 def authorize(principal, installation, permission='device-read', resource=None):
+    from identity.policy_evaluation import policy_fact
     if not active_installation(installation) or not principal.user or not principal.user.is_active:
         raise PermissionDenied
     if principal.application and (principal.application.service_id != installation.service_id or
-                                  not principal.application.is_usable(None)):
+            not policy_fact(('edge_application_usable', id(principal), principal.application.pk),
+                            lambda: principal.application.is_usable(None))):
         raise PermissionDenied
     member = membership_for(principal.user, installation.service)
     if not member and not principal.user.is_superuser:
@@ -99,7 +101,10 @@ def authorize(principal, installation, permission='device-read', resource=None):
         if resource.organization_id != installation.organization_id:
             raise PermissionDenied
         require_access(principal, resource, 'edge.resource_access')
-    permissions = set(authorization_for(member, installation.service, principal)['permissions']) if member else {'admin'}
+    # Reuse only within an explicit live policy evaluation (such as one People
+    # read). Resource access above still executes for each contributing device.
+    permissions = set(policy_fact(('edge_service_permissions', id(principal), str(installation.pk), str(member.pk)),
+        lambda: authorization_for(member, installation.service, principal))['permissions']) if member else {'admin'}
     if permission not in permissions and 'admin' not in permissions:
         audit(installation, 'edge.permission_denied', principal=principal, target=resource.pk if resource else installation.pk,
             outcome='denied', reason='permission_required')
