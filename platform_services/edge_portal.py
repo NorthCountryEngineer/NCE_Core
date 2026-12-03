@@ -29,6 +29,8 @@ OPERATION_LABELS = {
 def review_details(job, principal, installation):
     """Show the immutable target, subject to the same resource permissions."""
     job.operation_label = OPERATION_LABELS.get(job.kind, job.kind)
+    if edge.is_face_design(job.kind, job.arguments):
+        job.operation_label = 'Robot face ' + job.arguments['face_design'].get('operation', 'design')
     job.review_release = None
     job.review_plan = None
     if job.kind == 'app.deploy':
@@ -92,6 +94,7 @@ def index(request, slug):
         except PermissionDenied:
             continue
         device.can_manage = 'admin' in permissions or 'device-manage' in permissions
+        device.can_face_edit = device.can_manage and edge.face_design_capable(device)
         device.operations = [(kind, OPERATION_LABELS[kind]) for kind, permission in edge.OPERATIONS.items()
                              if kind != 'app.command' and ('admin' in permissions or permission in permissions)]
         device.recent_jobs = []
@@ -102,7 +105,8 @@ def index(request, slug):
                 continue
             job.can_approve = (job.status == 'awaiting_approval' and ('admin' in permissions or
                 'job-approve' in permissions and edge.OPERATIONS[job.kind] in permissions))
-            job.can_cancel = job.status not in edge.TERMINAL and ('admin' in permissions or edge.OPERATIONS[job.kind] in permissions)
+            cancel_permission = 'device-manage' if edge.is_face_design(job.kind, job.arguments) else edge.OPERATIONS[job.kind]
+            job.can_cancel = job.status not in edge.TERMINAL and ('admin' in permissions or cancel_permission in permissions)
             review_details(job, principal, installation)
             device.recent_jobs.append(job)
         devices.append(device)
@@ -134,11 +138,19 @@ def console(request, organization, installation, principal, pk):
             edge.authorize(principal, installation, resource=job)
         except PermissionDenied:
             continue
+        job.console_title = job.arguments.get('command', 'Robot operation')
         job.console_output = job.result.get('output', '')
+        if edge.is_face_design(job.kind, job.arguments):
+            action = job.arguments['face_design']
+            job.console_title = 'Face ' + action['operation'] + ' · ' + action['emotion']
+            if job.status == 'succeeded':
+                value = job.result.get('result', {})
+                job.console_output = 'Device confirmed ' + str(value.get('emotion', 'face')) + ' revision ' + str(value.get('revision', '?'))
         jobs.append(job)
     can_command = 'app.command' in edge.device_values(device, permissions).get('allowed_actions', [])
     return render(request, 'platform_services/edge_console.html', {'organization': organization,
         'device': device, 'jobs': jobs, 'can_command': can_command, 'request_id': str(uuid.uuid4()),
+        'can_face_edit': ('admin' in permissions or 'device-manage' in permissions),
         'has_pending': any(job.status not in edge.TERMINAL for job in jobs)})
 
 

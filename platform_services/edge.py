@@ -176,6 +176,20 @@ def command_capable(device):
     return isinstance(capabilities, list) and 'app.command' in capabilities
 
 
+def face_design_capable(device):
+    capabilities = device.report.get('capabilities')
+    return isinstance(capabilities, list) and 'app.face_design' in capabilities
+
+
+def is_face_design(kind, arguments):
+    return kind == 'app.command' and isinstance(arguments, dict) and 'face_design' in arguments
+
+
+def face_design_write(kind, arguments):
+    return (is_face_design(kind, arguments) and isinstance(arguments['face_design'], dict)
+            and arguments['face_design'].get('operation') in {'save', 'reset'})
+
+
 def device_values(device, permissions=None):
     value = {'id': str(device.pk), 'name': device.name, 'active': device.active, 'online': device.online,
         'last_seen_at': device.last_seen_at.isoformat() if device.last_seen_at else None,
@@ -202,7 +216,8 @@ def job_values(job, permissions=None):
     if permissions is not None:
         value['can_approve'] = bool(job.status == 'awaiting_approval' and ('admin' in permissions or
             'job-approve' in permissions and OPERATIONS[job.kind] in permissions))
-        value['can_cancel'] = bool(job.status not in TERMINAL and ('admin' in permissions or OPERATIONS[job.kind] in permissions))
+        cancel_permission = 'device-manage' if is_face_design(job.kind, job.arguments) else OPERATIONS[job.kind]
+        value['can_cancel'] = bool(job.status not in TERMINAL and ('admin' in permissions or cancel_permission in permissions))
     return value
 
 
@@ -389,6 +404,11 @@ def validated_arguments(device, kind, arguments):
     if kind not in OPERATIONS or not isinstance(arguments, dict):
         raise ValidationError('Unsupported edge operation.')
     if kind == 'app.command':
+        if set(arguments) == {'face_design'}:
+            from . import edge_face_design
+            if not face_design_capable(device):
+                raise ValidationError('This robot needs the face editor update before using this feature.')
+            return {'face_design': edge_face_design.request(arguments['face_design'])}
         if not command_capable(device):
             raise ValidationError('This device needs the command-capable edge agent before using the console.')
         command = arguments.get('command')
@@ -423,7 +443,10 @@ def validated_arguments(device, kind, arguments):
 
 
 def authorize_operation(principal, device, kind, arguments, resource=None):
-    authorize(principal, device.installation, OPERATIONS.get(kind, 'device-read'), resource or device)
+    permission = 'device-manage' if is_face_design(kind, arguments) else OPERATIONS.get(kind, 'device-read')
+    authorize(principal, device.installation, permission, resource or device)
+    if is_face_design(kind, arguments) and not face_design_capable(device):
+        raise PermissionDenied
     if kind == 'app.deploy':
         release = EdgeRelease.objects.filter(pk=arguments.get('release_id'), installation=device.installation).first()
         if not release:
@@ -510,7 +533,10 @@ def live_request_authority(job):
 @transaction.atomic
 def cancel_job(job, principal):
     job = EdgeJob.objects.select_for_update().get(pk=job.pk)
-    authorize(principal, job.device.installation, OPERATIONS[job.kind], job)
+    if is_face_design(job.kind, job.arguments):
+        authorize(principal, job.device.installation, 'device-manage', job)
+    else:
+        authorize(principal, job.device.installation, OPERATIONS[job.kind], job)
     if job.status in TERMINAL:
         return job
     job.cancel_requested = True
@@ -524,7 +550,7 @@ def cancel_job(job, principal):
 def _expire(device):
     now = timezone.now()
     for job in device.jobs.select_for_update().filter(status__in=['claimed', 'running'], lease_expires_at__lte=now):
-        if job.kind in MUTATIONS:
+        if job.kind in MUTATIONS or face_design_write(job.kind, job.arguments):
             job.status, job.error = 'uncertain', 'Agent lease expired; inspect the device before requesting new work.'
         else:
             job.status, job.error = 'failed', 'The agent did not complete this read operation.'
@@ -638,7 +664,7 @@ def heartbeat(credential, agent_version, report, job_id=None, token=None):
 
 @transaction.atomic
 def complete_job(job, credential, token, status, result):
-    safe_document(result)
+    safe_document(result, limit=65536 if is_face_design(job.kind, job.arguments) else 262144)
     if status not in {'succeeded', 'failed', 'rebooting'}:
         raise ValidationError('Invalid job result status.')
     EdgeDevice.objects.select_for_update().get(pk=credential.device_id)
@@ -646,6 +672,9 @@ def complete_job(job, credential, token, status, result):
     job = EdgeJob.objects.select_for_update().select_related('device__installation').get(pk=job.pk)
     if not lease_matches(job, credential, token):
         raise PermissionDenied
+    if is_face_design(job.kind, job.arguments) and status == 'succeeded':
+        from . import edge_face_design
+        edge_face_design.response(result, job_id=job.pk, requested=job.arguments['face_design'])
     digest = canonical_digest({'status': status, 'result': result})
     if job.status in {'succeeded', 'failed'}:
         if job.result_digest != digest:
@@ -657,7 +686,9 @@ def complete_job(job, credential, token, status, result):
         return job
     # This authorizes acknowledgement only, never a second execution. A device
     # with a durable completion journal can recover a lost result response.
-    recovery = job.kind in MUTATIONS and job.status in {'running', 'rebooting', 'uncertain'} and job.started_at and job.started_at > timezone.now()-timedelta(hours=24)
+    recovery = ((job.kind in MUTATIONS or face_design_write(job.kind, job.arguments))
+                and job.status in {'running', 'rebooting', 'uncertain'} and job.started_at
+                and job.started_at > timezone.now()-timedelta(hours=24))
     if (not job.started_at or (job.status != 'running' and not recovery) or
             not recovery and (not job.lease_expires_at or job.lease_expires_at <= timezone.now())):
         raise Conflict('This result cannot complete the job in its current state.')

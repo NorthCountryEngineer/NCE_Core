@@ -1,0 +1,38 @@
+{% extends "identity/base.html" %}
+{% block title %}Draw faces · {{ device.name }}{% endblock %}
+{% block extra_head %}
+<style>
+.face-workspace{display:grid;grid-template-columns:minmax(240px,2fr) minmax(220px,1fr);gap:1.3rem;align-items:start}.face-paper{background:#0b1725;border:1px solid #476276;border-radius:16px;padding:1rem}.face-paper canvas{display:block;width:100%;height:auto;touch-action:none;background:#07111d;border-radius:10px}.face-tools{display:flex;gap:.65rem;flex-wrap:wrap;align-items:center}.face-tools label{display:grid;gap:.3rem}.face-panel{display:grid;gap:1rem}.face-note{color:var(--text-muted,#687787);font-size:.93rem}.face-confirmed{border-left:4px solid #309879;padding:.7rem 1rem;background:#30987912}.face-warning{color:#b55425}.face-workspace button:disabled{opacity:.5}#face-status{min-height:3rem}@media(max-width:740px){.face-workspace{grid-template-columns:1fr}}
+</style>
+{% endblock %}
+{% block content %}
+<p><a href="{% url 'edge_console' organization.slug device.pk %}">{{ device.name }} console</a></p>
+<h1>Draw faces for {{ device.name }}</h1>
+<p>Draw an expression, then save and show it on the robot. Its eyes blink and follow movement; HDMI and the native cockpit use the robot’s animated rendering.</p>
+<div id="face-editor">
+<form hidden id="face-csrf">{% csrf_token %}</form>
+<div class="face-workspace">
+  <section class="face-paper" aria-labelledby="face-draft-label">
+    <h2 id="face-draft-label" style="color:#e5f1fa">Editable draft</h2>
+    <canvas id="face-canvas" width="800" height="416" tabindex="0" aria-label="Face drawing canvas. Choose a layer, then draw with touch, a pen, or a mouse."></canvas>
+    <p class="face-note" style="color:#b1c3d4">This is your local drawing, not a live robot image. Colored guides mark the two eyes and mouth; guides are not saved. The robot applies the expression’s saved color.</p>
+    <div class="face-tools"><button type="button" id="face-undo">Undo stroke</button><button type="button" id="face-clear">Clear draft</button><span id="face-count" class="face-note"></span></div>
+  </section>
+  <section class="face-panel" aria-label="Face controls">
+    <div class="face-tools">
+      <label>Expression <select id="face-emotion"></select></label>
+      <label>Draw layer <select id="face-part"><option value="left_eye">Left eye</option><option value="right_eye">Right eye</option><option value="mouth">Mouth</option><option value="detail">Detail</option></select></label>
+      <label>Stroke width <input type="range" id="face-width" min="2" max="40" value="12"><output id="face-width-label">12</output></label>
+    </div>
+    <p class="face-note">Assign eye strokes to the matching eye layer so they can blink. Use Detail for marks that should stay still. Save &amp; show and Restore &amp; show select this expression on the robot. Driving still takes priority while it moves. Loading and drawing here leave the robot unchanged.</p>
+    <div class="face-confirmed"><strong id="face-revision">No device-confirmed revision loaded</strong><p id="face-confirmation">Load from the robot before saving or restoring built-in artwork.</p></div>
+    <div class="face-tools"><button type="button" id="face-load">Load from robot</button><button type="button" id="face-save">Save &amp; show</button><button type="button" id="face-reset">Restore &amp; show</button></div>
+    <p id="face-status" role="status" aria-live="polite"></p>
+    <p class="face-note">Requests travel through Core and may take a few seconds. Save and restore are explicit actions; an interrupted request is never sent again automatically. Unsaved drafts stay in this page only.</p>
+    <p><a href="{% url 'edge_console' organization.slug device.pk %}">View request history and device responses</a></p>
+  </section>
+</div>
+</div>
+{{ editor_data|json_script:"face-editor-data" }}
+<script>{% include 'platform_services/edge_face_editor.js.html' %}</script>
+{% endblock %}

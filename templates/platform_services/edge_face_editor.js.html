@@ -1,0 +1,126 @@
+(() => {
+  'use strict';
+  const config = JSON.parse(document.getElementById('face-editor-data').textContent);
+  const el = name => document.getElementById('face-' + name);
+  const canvas = el('canvas'), pen = canvas.getContext('2d');
+  let emotion = 'happy', strokes = [], revision = null, dirty = false, active = null, pending = null;
+  let online = config.device_online, pollGeneration = 0;
+  const titles = {left_eye:'Left eye',right_eye:'Right eye',mouth:'Mouth',detail:'Detail'};
+  config.emotions.forEach(value => { const option = document.createElement('option'); option.value=value; option.textContent=value === 'stop' ? 'Stop sign' : value[0].toUpperCase()+value.slice(1); el('emotion').append(option); });
+  el('emotion').value = emotion;
+  const clone = value => JSON.parse(JSON.stringify(value));
+  const totalPoints = () => strokes.reduce((n, stroke) => n + stroke.points.length, 0);
+  function notice(text, warning=false) { el('status').textContent=text; el('status').classList.toggle('face-warning',warning); }
+  function refresh() {
+    const unavailable = !config.capable || !online || pending !== null;
+    ['emotion','part','width','undo','clear','load'].forEach(id => { el(id).disabled = pending !== null || (id === 'load' && unavailable); });
+    el('save').disabled = unavailable || revision === null || strokes.length === 0;
+    el('reset').disabled = unavailable || revision === null;
+    el('undo').disabled ||= strokes.length === 0;
+    el('clear').disabled ||= strokes.length === 0;
+    el('count').textContent = `${strokes.length}/64 strokes · ${totalPoints()}/2048 points`;
+    el('revision').textContent = revision === null ? 'No device-confirmed revision loaded' : `Device-confirmed revision ${revision}`;
+    el('confirmation').textContent = revision === null ? 'Load from the robot before saving or restoring built-in artwork.' : (dirty ? 'Unsaved local edits. The robot still has the last confirmed artwork.' : 'This revision was confirmed by the robot. Built-in artwork is shown as an empty draft.');
+    paint();
+  }
+  function paint() {
+    pen.clearRect(0,0,canvas.width,canvas.height);
+    pen.save(); pen.scale(canvas.width/1000,canvas.height/1000);
+    pen.strokeStyle='#274356'; pen.lineWidth=2; pen.setLineDash([9,9]);
+    for (const [x,y,w,h] of [[160,140,230,320],[610,140,230,320],[270,600,460,220]]) pen.strokeRect(x,y,w,h);
+    pen.setLineDash([]); pen.lineCap='round'; pen.lineJoin='round';
+    const colors={left_eye:'#70e3c7',right_eye:'#88baff',mouth:'#ffce75',detail:'#e3cdfb'};
+    for (const stroke of strokes) {
+      pen.strokeStyle=colors[stroke.part]; pen.fillStyle=colors[stroke.part]; pen.lineWidth=stroke.width;
+      if (stroke.points.length===1) { pen.beginPath(); pen.arc(stroke.points[0][0],stroke.points[0][1],stroke.width/2,0,2*Math.PI); pen.fill(); }
+      else { pen.beginPath(); stroke.points.forEach(([x,y],index) => index ? pen.lineTo(x,y) : pen.moveTo(x,y)); pen.stroke(); }
+    }
+    pen.restore();
+  }
+  function point(event) { const box=canvas.getBoundingClientRect(); return [Math.round(Math.max(0,Math.min(1000,(event.clientX-box.left)*1000/box.width))),Math.round(Math.max(0,Math.min(1000,(event.clientY-box.top)*1000/box.height)))]; }
+  canvas.addEventListener('pointerdown',event => {
+    if (pending || active || (event.pointerType==='mouse' && event.button!==0)) return;
+    if (strokes.length>=64 || totalPoints()>=2048) { notice('Drawing limit reached. Undo a stroke before adding more.',true); return; }
+    event.preventDefault(); canvas.setPointerCapture(event.pointerId);
+    active={id:event.pointerId,stroke:{part:el('part').value,width:Number(el('width').value),points:[point(event)]}};
+    strokes.push(active.stroke); dirty=true; refresh();
+  });
+  canvas.addEventListener('pointermove',event => {
+    if (!active || active.id!==event.pointerId) return;
+    const points=active.stroke.points, next=point(event), last=points[points.length-1];
+    if (points.length<256 && totalPoints()<2048 && Math.hypot(next[0]-last[0],next[1]-last[1])>=3) { points.push(next); refresh(); }
+  });
+  function end(event) { if (active && active.id===event.pointerId) active=null; }
+  canvas.addEventListener('pointerup',end); canvas.addEventListener('pointercancel',end); canvas.addEventListener('lostpointercapture',end);
+  el('width').addEventListener('input',() => { el('width-label').textContent=el('width').value; });
+  el('undo').addEventListener('click',() => { strokes.pop(); active=null; dirty=true; refresh(); });
+  el('clear').addEventListener('click',() => { if (confirm('Clear this local draft? The saved robot face will stay unchanged.')) { strokes=[]; active=null; dirty=true; refresh(); } });
+  el('emotion').addEventListener('change',() => {
+    if (dirty && !confirm('Discard this expression’s unsaved local draft?')) { el('emotion').value=emotion; return; }
+    emotion=el('emotion').value; strokes=[]; revision=null; dirty=false; active=null;
+    notice('Load this expression from the robot before saving.'); refresh();
+  });
+  function validDrawing(value) {
+    if (!value || value.schema_version!==1 || !Array.isArray(value.strokes) || value.strokes.length<1 || value.strokes.length>64) return false;
+    let count=0;
+    return value.strokes.every(s => s && Object.keys(s).length===3 && Object.hasOwn(titles,s.part) && Number.isInteger(s.width) && s.width>=2 && s.width<=40 && Array.isArray(s.points) && s.points.length>0 && s.points.length<=256 && (count+=s.points.length)<=2048 && s.points.every(p => Array.isArray(p) && p.length===2 && p.every(n => Number.isInteger(n) && n>=0 && n<=1000)));
+  }
+  function result(job) {
+    const value=job.result?.result;
+    if (!value || value.emotion!==emotion || !Number.isInteger(value.revision) || value.revision<0 || value.revision>2147483647 || (value.drawing!==null && !validDrawing(value.drawing))) throw new Error('The device returned an invalid face receipt. Load again before saving.');
+    revision=value.revision; strokes=value.drawing ? clone(value.drawing.strokes) : []; dirty=false;
+    notice(`Robot confirmed ${emotion} revision ${revision}${value.drawing===null ? ' with built-in artwork' : ''}.`);
+  }
+  async function jsonResponse(response) {
+    if (response.redirected) throw new Error('Core sign-in changed. Sign in again, then load the robot revision.');
+    const value=await response.json().catch(() => { throw new Error('Core did not return a valid receipt.'); });
+    if (!response.ok) throw new Error(value.error || 'Core did not authorize this request.');
+    return value;
+  }
+  async function poll(job, stamp) {
+    let remaining=75;
+    while (stamp===pollGeneration) {
+      if (['succeeded','failed','cancelled','uncertain'].includes(job.status)) {
+        pending=null;
+        if (job.status==='succeeded') result(job);
+        else { revision=null; notice(`Request ${job.status}. ${job.error || 'Load the current robot revision before trying again.'} No request was replayed.`,true); }
+        refresh(); return;
+      }
+      notice(`${online ? 'Robot request' : 'Robot offline; request'} ${job.status}. Waiting for the device confirmation…`);
+      if (--remaining<0) { notice('Still awaiting confirmation. Refresh this page to check the existing request; it will not be sent again.',true); return; }
+      await new Promise(resolve => setTimeout(resolve,2000));
+      if (stamp!==pollGeneration) return;
+      const url=new URL(job.poll_url,location.href);
+      if (url.origin!==location.origin) throw new Error('Invalid Core status address.');
+      const value=await jsonResponse(await fetch(url,{credentials:'same-origin',cache:'no-store'}));
+      online=value.device_online; job=value.job; pending=job;
+    }
+  }
+  async function send(operation) {
+    if (pending || !config.capable || !online || (operation!=='get' && revision===null)) return;
+    if (active) return;
+    if (operation==='get' && dirty && !confirm('Replace this local draft with the robot’s saved artwork?')) return;
+    if (operation==='reset' && !confirm('Restore and show this expression’s built-in artwork on the robot?')) return;
+    const action={operation,emotion};
+    if (operation!=='get') action.expected_revision=revision;
+    if (operation==='save') action.drawing={schema_version:1,strokes:clone(strokes)};
+    const stamp=++pollGeneration;
+    pending={status:'submitting'}; refresh(); notice('Sending one request to Core…');
+    try {
+      const value=await jsonResponse(await fetch(config.request_url,{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-CSRFToken':document.querySelector('#face-csrf input').value},body:JSON.stringify({request_id:crypto.randomUUID(),face_design:action})}));
+      if (stamp!==pollGeneration) return;
+      pending=value.job; online=value.device_online;
+      await poll(value.job,stamp);
+    } catch(error) { if(stamp===pollGeneration) { pending=null; revision=null; notice(`${error.message} No request was replayed. Refresh the page to check pending work, then load before another save.`,true); refresh(); } }
+  }
+  el('load').addEventListener('click',() => send('get')); el('save').addEventListener('click',() => send('save')); el('reset').addEventListener('click',() => send('reset'));
+  window.addEventListener('beforeunload',event => { if(dirty || pending) { event.preventDefault(); event.returnValue=''; } });
+  refresh();
+  if (!config.capable) notice('This robot needs the face editor software update. Your draft can still be drawn locally.',true);
+  else if (!online) notice('Robot offline. Your draft can be drawn here; refresh after it reconnects, then load before saving.',true);
+  else notice('Choose an expression and load its saved artwork from the robot.');
+  if (config.pending) {
+    emotion=config.pending.face_design.emotion; el('emotion').value=emotion; pending=config.pending; refresh();
+    poll(config.pending,++pollGeneration).catch(error => { pending=null; revision=null; notice(`${error.message} No request was replayed.`,true); refresh(); });
+  }
+})();
