@@ -16,7 +16,7 @@
     <h2 id="face-draft-label" style="color:#e5f1fa">Editable draft</h2>
     <canvas id="face-canvas" width="800" height="416" tabindex="0" aria-label="Face drawing canvas. Choose a layer, then draw with touch, a pen, or a mouse."></canvas>
     <p class="face-note" style="color:#b1c3d4">This is your local drawing, not a live robot image. Colored guides mark the two eyes and mouth; guides are not saved. The robot applies the expression’s saved color.</p>
-    <div class="face-tools"><button type="button" id="face-undo">Undo stroke</button><button type="button" id="face-clear">Clear draft</button><span id="face-count" class="face-note"></span></div>
+    <div class="face-tools"><button type="button" id="face-undo">Undo stroke</button><button type="button" id="face-clear">Clear draft</button><button type="button" id="face-discard">Discard draft</button><span id="face-count" class="face-note"></span></div>
   </section>
   <section class="face-panel" aria-label="Face controls">
     <div class="face-tools">
@@ -28,7 +28,7 @@
     <div class="face-confirmed"><strong id="face-revision">No device-confirmed revision loaded</strong><p id="face-confirmation">Load from the robot before saving or restoring built-in artwork.</p></div>
     <div class="face-tools"><button type="button" id="face-load">Load from robot</button><button type="button" id="face-save">Save &amp; show</button><button type="button" id="face-reset">Restore &amp; show</button></div>
     <p id="face-status" role="status" aria-live="polite"></p>
-    <p class="face-note">Requests travel through Core and may take a few seconds. Save and restore are explicit actions; an interrupted request is never sent again automatically. Unsaved drafts stay in this page only.</p>
+    <p class="face-note">Requests travel through Core and may take a few seconds. Save and restore are explicit actions; an interrupted request is never sent again automatically. Drafts stay in this browser tab through page refreshes. When the robot reconnects, refresh this page and load its current revision before saving. Loading keeps an unsaved local draft; Discard draft lets you load the saved robot artwork instead.</p>
     <p><a href="{% url 'edge_console' organization.slug device.pk %}">View request history and device responses</a></p>
   </section>
 </div>

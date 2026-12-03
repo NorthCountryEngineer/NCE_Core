@@ -42,7 +42,7 @@ def editor(request, organization, installation, principal, pk):
             edge.authorize(principal, installation, 'device-manage', job)
             pending = job_value(job, organization.slug)
             break
-    data = {'emotions': list(edge_face_design.EMOTIONS), 'parts': list(edge_face_design.PARTS),
+    data = {'device_id': str(device.pk), 'emotions': list(edge_face_design.EMOTIONS), 'parts': list(edge_face_design.PARTS),
             'device_online': device.online, 'capable': edge.face_design_capable(device),
             'request_url': reverse('edge_face_design_request', args=[organization.slug, device.pk]),
             'pending': pending}

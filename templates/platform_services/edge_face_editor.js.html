@@ -3,17 +3,42 @@
   const config = JSON.parse(document.getElementById('face-editor-data').textContent);
   const el = name => document.getElementById('face-' + name);
   const canvas = el('canvas'), pen = canvas.getContext('2d');
-  let emotion = 'happy', strokes = [], revision = null, dirty = false, active = null, pending = null;
+  let emotion = config.emotions.includes(config.pending?.face_design?.emotion) ? config.pending.face_design.emotion : 'happy';
+  let strokes = [], revision = null, dirty = false, active = null, pending = null;
   let online = config.device_online, pollGeneration = 0;
   const titles = {left_eye:'Left eye',right_eye:'Right eye',mouth:'Mouth',detail:'Detail'};
   config.emotions.forEach(value => { const option = document.createElement('option'); option.value=value; option.textContent=value === 'stop' ? 'Stop sign' : value[0].toUpperCase()+value.slice(1); el('emotion').append(option); });
   el('emotion').value = emotion;
   const clone = value => JSON.parse(JSON.stringify(value));
   const totalPoints = () => strokes.reduce((n, stroke) => n + stroke.points.length, 0);
+  const draftKey = () => `nce-face-draft-v1:${config.device_id}:${emotion}`;
+  function validDraft(value) {
+    return value && Object.keys(value).length===2 && value.schema_version===1 && Array.isArray(value.strokes)
+      && (value.strokes.length===0 || validDrawing(value)) && JSON.stringify(value).length<=49152;
+  }
+  function keepDraft() {
+    if (!dirty) return;
+    const value={schema_version:1,strokes};
+    if (!validDraft(value)) return;
+    try { sessionStorage.setItem(draftKey(),JSON.stringify(value)); }
+    catch { notice('This tab cannot retain its draft through refresh. Keep the page open until you save.',true); }
+  }
+  function restoreDraft() {
+    revision=null;
+    try {
+      const raw=sessionStorage.getItem(draftKey());
+      if (!raw) return false;
+      if (raw.length>49152) { sessionStorage.removeItem(draftKey()); return false; }
+      const value=JSON.parse(raw);
+      if (!validDraft(value)) { sessionStorage.removeItem(draftKey()); return false; }
+      strokes=clone(value.strokes); dirty=true; return true;
+    } catch { return false; }
+  }
+  function forgetDraft() { try { sessionStorage.removeItem(draftKey()); } catch {} }
   function notice(text, warning=false) { el('status').textContent=text; el('status').classList.toggle('face-warning',warning); }
   function refresh() {
     const unavailable = !config.capable || !online || pending !== null;
-    ['emotion','part','width','undo','clear','load'].forEach(id => { el(id).disabled = pending !== null || (id === 'load' && unavailable); });
+    ['emotion','part','width','undo','clear','discard','load'].forEach(id => { el(id).disabled = pending !== null || (id === 'load' && unavailable); });
     el('save').disabled = unavailable || revision === null || strokes.length === 0;
     el('reset').disabled = unavailable || revision === null;
     el('undo').disabled ||= strokes.length === 0;
@@ -25,15 +50,15 @@
   }
   function paint() {
     pen.clearRect(0,0,canvas.width,canvas.height);
-    pen.save(); pen.scale(canvas.width/1000,canvas.height/1000);
+    pen.save();
     pen.strokeStyle='#274356'; pen.lineWidth=2; pen.setLineDash([9,9]);
-    for (const [x,y,w,h] of [[160,140,230,320],[610,140,230,320],[270,600,460,220]]) pen.strokeRect(x,y,w,h);
+    for (const [x,y,w,h] of [[160,140,230,320],[610,140,230,320],[270,600,460,220]]) pen.strokeRect(x*canvas.width/1000,y*canvas.height/1000,w*canvas.width/1000,h*canvas.height/1000);
     pen.setLineDash([]); pen.lineCap='round'; pen.lineJoin='round';
     const colors={left_eye:'#70e3c7',right_eye:'#88baff',mouth:'#ffce75',detail:'#e3cdfb'};
     for (const stroke of strokes) {
-      pen.strokeStyle=colors[stroke.part]; pen.fillStyle=colors[stroke.part]; pen.lineWidth=stroke.width;
-      if (stroke.points.length===1) { pen.beginPath(); pen.arc(stroke.points[0][0],stroke.points[0][1],stroke.width/2,0,2*Math.PI); pen.fill(); }
-      else { pen.beginPath(); stroke.points.forEach(([x,y],index) => index ? pen.lineTo(x,y) : pen.moveTo(x,y)); pen.stroke(); }
+      pen.strokeStyle=colors[stroke.part]; pen.fillStyle=colors[stroke.part]; pen.lineWidth=stroke.width*canvas.width/400;
+      if (stroke.points.length===1) { pen.beginPath(); pen.arc(stroke.points[0][0]*canvas.width/1000,stroke.points[0][1]*canvas.height/1000,pen.lineWidth/2,0,2*Math.PI); pen.fill(); }
+      else { pen.beginPath(); stroke.points.forEach(([x,y],index) => index ? pen.lineTo(x*canvas.width/1000,y*canvas.height/1000) : pen.moveTo(x*canvas.width/1000,y*canvas.height/1000)); pen.stroke(); }
     }
     pen.restore();
   }
@@ -50,26 +75,30 @@
     const points=active.stroke.points, next=point(event), last=points[points.length-1];
     if (points.length<256 && totalPoints()<2048 && Math.hypot(next[0]-last[0],next[1]-last[1])>=3) { points.push(next); refresh(); }
   });
-  function end(event) { if (active && active.id===event.pointerId) active=null; }
+  function end(event) { if (active && active.id===event.pointerId) { active=null; keepDraft(); } }
   canvas.addEventListener('pointerup',end); canvas.addEventListener('pointercancel',end); canvas.addEventListener('lostpointercapture',end);
   el('width').addEventListener('input',() => { el('width-label').textContent=el('width').value; });
-  el('undo').addEventListener('click',() => { strokes.pop(); active=null; dirty=true; refresh(); });
-  el('clear').addEventListener('click',() => { if (confirm('Clear this local draft? The saved robot face will stay unchanged.')) { strokes=[]; active=null; dirty=true; refresh(); } });
+  el('undo').addEventListener('click',() => { strokes.pop(); active=null; dirty=true; keepDraft(); refresh(); });
+  el('clear').addEventListener('click',() => { if (confirm('Clear this local draft? The saved robot face will stay unchanged.')) { strokes=[]; active=null; dirty=true; keepDraft(); refresh(); } });
+  el('discard').addEventListener('click',() => { if (confirm('Discard your local draft? The saved robot face will stay unchanged.')) { forgetDraft(); strokes=[]; active=null; revision=null; dirty=false; notice('Draft discarded. Load the saved artwork from the robot.'); refresh(); } });
   el('emotion').addEventListener('change',() => {
-    if (dirty && !confirm('Discard this expression’s unsaved local draft?')) { el('emotion').value=emotion; return; }
+    keepDraft();
     emotion=el('emotion').value; strokes=[]; revision=null; dirty=false; active=null;
-    notice('Load this expression from the robot before saving.'); refresh();
+    const restored=restoreDraft();
+    notice(restored ? 'Local draft restored. Load the robot’s current revision before saving.' : 'Load this expression from the robot before saving.'); refresh();
   });
   function validDrawing(value) {
-    if (!value || value.schema_version!==1 || !Array.isArray(value.strokes) || value.strokes.length<1 || value.strokes.length>64) return false;
+    if (!value || Object.keys(value).length!==2 || value.schema_version!==1 || !Array.isArray(value.strokes) || value.strokes.length<1 || value.strokes.length>64) return false;
     let count=0;
     return value.strokes.every(s => s && Object.keys(s).length===3 && Object.hasOwn(titles,s.part) && Number.isInteger(s.width) && s.width>=2 && s.width<=40 && Array.isArray(s.points) && s.points.length>0 && s.points.length<=256 && (count+=s.points.length)<=2048 && s.points.every(p => Array.isArray(p) && p.length===2 && p.every(n => Number.isInteger(n) && n>=0 && n<=1000)));
   }
   function result(job) {
     const value=job.result?.result;
     if (!value || value.emotion!==emotion || !Number.isInteger(value.revision) || value.revision<0 || value.revision>2147483647 || (value.drawing!==null && !validDrawing(value.drawing))) throw new Error('The device returned an invalid face receipt. Load again before saving.');
-    revision=value.revision; strokes=value.drawing ? clone(value.drawing.strokes) : []; dirty=false;
-    notice(`Robot confirmed ${emotion} revision ${revision}${value.drawing===null ? ' with built-in artwork' : ''}.`);
+    const keepLocal=job.face_design?.operation==='get' && dirty;
+    revision=value.revision;
+    if (!keepLocal) { strokes=value.drawing ? clone(value.drawing.strokes) : []; dirty=false; forgetDraft(); }
+    notice(keepLocal ? `Robot confirmed revision ${revision}. Your local draft was kept and can now be saved.` : `Robot confirmed ${emotion} revision ${revision}${value.drawing===null ? ' with built-in artwork' : ''}.`);
   }
   async function jsonResponse(response) {
     if (response.redirected) throw new Error('Core sign-in changed. Sign in again, then load the robot revision.');
@@ -99,7 +128,6 @@
   async function send(operation) {
     if (pending || !config.capable || !online || (operation!=='get' && revision===null)) return;
     if (active) return;
-    if (operation==='get' && dirty && !confirm('Replace this local draft with the robot’s saved artwork?')) return;
     if (operation==='reset' && !confirm('Restore and show this expression’s built-in artwork on the robot?')) return;
     const action={operation,emotion};
     if (operation!=='get') action.expected_revision=revision;
@@ -114,13 +142,14 @@
     } catch(error) { if(stamp===pollGeneration) { pending=null; revision=null; notice(`${error.message} No request was replayed. Refresh the page to check pending work, then load before another save.`,true); refresh(); } }
   }
   el('load').addEventListener('click',() => send('get')); el('save').addEventListener('click',() => send('save')); el('reset').addEventListener('click',() => send('reset'));
-  window.addEventListener('beforeunload',event => { if(dirty || pending) { event.preventDefault(); event.returnValue=''; } });
+  window.addEventListener('beforeunload',event => { keepDraft(); if(dirty || pending) { event.preventDefault(); event.returnValue=''; } });
+  const restored=restoreDraft();
   refresh();
   if (!config.capable) notice('This robot needs the face editor software update. Your draft can still be drawn locally.',true);
-  else if (!online) notice('Robot offline. Your draft can be drawn here; refresh after it reconnects, then load before saving.',true);
-  else notice('Choose an expression and load its saved artwork from the robot.');
-  if (config.pending) {
-    emotion=config.pending.face_design.emotion; el('emotion').value=emotion; pending=config.pending; refresh();
+  else if (!online) notice('Robot offline. Your draft is kept in this tab; refresh after it reconnects, then load before saving.',true);
+  else notice(restored ? 'Local draft restored. Load the robot’s current revision before saving.' : 'Choose an expression and load its saved artwork from the robot.');
+  if (config.pending && config.emotions.includes(config.pending.face_design?.emotion)) {
+    pending=config.pending; refresh();
     poll(config.pending,++pollGeneration).catch(error => { pending=null; revision=null; notice(`${error.message} No request was replayed.`,true); refresh(); });
   }
 })();
