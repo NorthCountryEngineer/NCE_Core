@@ -9,10 +9,13 @@ from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
+from django.utils.cache import patch_vary_headers
+from django.utils.http import parse_etags
 from oauth2_provider.models import get_access_token_model
 
 from identity.access import Principal, evidence_for
 from identity.views import token_claims
+from identity.policy_evaluation import policy_evaluation
 from . import edge
 from .api import bearer, body, response
 from .edge_models import EdgeDevice, EdgeJob, EdgeRelease
@@ -276,6 +279,7 @@ def private_response(value, status=200):
     return result
 
 
+@policy_evaluation()
 @human_api()
 def people(request):
     from . import edge_people
@@ -293,15 +297,25 @@ def person(request, pk):
     return private_response({'person': function(request.edge_installation, request.access_principal, pk, value)})
 
 
+@policy_evaluation()
 @human_api()
 def person_sample(request, pk, sample_pk):
     from . import edge_people
-    content, digest = edge_people.sample_bytes(request.edge_installation, request.access_principal, pk, sample_pk)
-    result = HttpResponse(content, content_type='image/jpeg')
+    record, sample = edge_people.sample_metadata(request.edge_installation, request.access_principal, pk, sample_pk)
+    digest = sample['sha256']
+    etag = '"' + digest + '"'
+    validators = parse_etags(request.headers.get('If-None-Match', '')[:4096])
+    if '*' in validators or any(value.removeprefix('W/') == etag for value in validators):
+        result = HttpResponse(status=304)
+    else:
+        content = edge_people._sample_content(request.edge_installation, record, sample)
+        result = HttpResponse(content, content_type='image/jpeg')
+        result['Content-Length'] = str(len(content))
     result['Cache-Control'] = 'private, no-store'
+    result['ETag'] = etag
+    patch_vary_headers(result, ('Authorization', 'X-Core-Purpose'))
     result['X-Content-Type-Options'] = 'nosniff'
     result['X-Content-SHA256'] = digest
-    result['Content-Length'] = str(len(content))
     return result
 
 
