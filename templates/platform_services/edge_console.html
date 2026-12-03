@@ -5,6 +5,7 @@
 <p><a href="{% url 'edge_dashboard' organization.slug %}">NCE Robotics</a></p>
 <h1>{{ device.name }} console</h1>
 <p>{% if device.online %}Online{% else %}Offline{% endif %} · Last contact {{ device.last_seen_at|default:"never" }}</p>
+{% if can_face_edit %}<p><a href="{% url 'edge_face_editor' organization.slug device.pk %}">Draw robot faces</a></p>{% endif %}
 <section>
 <h2>Send a command</h2>
 <p>Responses come from the application running on your Orange Pi. Try <code>hello</code>, <code>status</code>, <code>hostname</code>, <code>uptime</code>, <code>temperature</code>, <code>memory</code>, <code>network</code>, or <code>help</code>.</p>
@@ -23,8 +24,8 @@
 {% if has_pending %}<p role="status">Waiting for the Orange Pi. This page refreshes in three seconds.</p>{% endif %}
 <section><h2>Command history</h2>
 {% for job in jobs %}<article>
-<h3><code>{{ job.arguments.command }}</code> · {{ job.status }}</h3>
-{% if job.console_output %}<pre>{{ job.console_output }}</pre><p>From {{ job.result.hostname }} · {{ job.result.observed_at }} · Application {{ job.result.application_version }}</p>
+<h3><code>{{ job.console_title }}</code> · {{ job.status }}</h3>
+{% if job.console_output %}<pre>{{ job.console_output }}</pre>{% if job.result.hostname %}<p>From {{ job.result.hostname }} · {{ job.result.observed_at }} · Application {{ job.result.application_version }}</p>{% endif %}
 {% elif job.status == 'failed' or job.status == 'cancelled' or job.status == 'uncertain' %}<p>{{ job.error|default:"No device response was received." }}</p>
 {% else %}<p>Awaiting a response from the device.</p>{% endif %}
 <p>Command ID: <code>{{ job.pk }}</code> · Requested {{ job.created_at }}</p>
